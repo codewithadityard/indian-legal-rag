@@ -1,0 +1,452 @@
+[
+  {
+    "id": 1,
+    "category": "Statute - Cyber Law",
+    "question": "What is the penalty for damage to computer or computer system without permission?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "43",
+    "expected_source": "statute",
+    "ground_truth": "Section 43 of the Information Technology Act provides for penalty and compensation up to one crore rupees for damage, copying, virus introduction, or unauthorized access to computer systems."
+  },
+  {
+    "id": 2,
+    "category": "Statute - Cyber Law",
+    "question": "What are the provisions and compensation for failure to protect sensitive personal data by a body corporate?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "43A",
+    "expected_source": "statute",
+    "ground_truth": "Section 43A of the IT Act makes a body corporate liable to pay compensation to affected persons if it is negligent in implementing and maintaining reasonable security practices for sensitive personal data."
+  },
+  {
+    "id": 3,
+    "category": "Statute - Cyber Law",
+    "question": "What is the punishment for tampering with computer source documents?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "65",
+    "expected_source": "statute",
+    "ground_truth": "Section 65 of the IT Act provides imprisonment up to three years, or with fine up to two lakh rupees, or both for knowingly concealing, destroying, or altering computer source code."
+  },
+  {
+    "id": 4,
+    "category": "Statute - Cyber Law",
+    "question": "What is the penalty for dishonestly receiving stolen computer resource or communication device?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66B",
+    "expected_source": "statute",
+    "ground_truth": "Under Section 66B of the IT Act, whoever dishonestly receives or retains any stolen computer resource shall be punished with imprisonment up to three years or fine up to one lakh rupees or both."
+  },
+  {
+    "id": 5,
+    "category": "Statute - Cyber Law",
+    "question": "What is the punishment for identity theft using electronic signature or password?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66C",
+    "expected_source": "statute",
+    "ground_truth": "Section 66C of the IT Act prescribes imprisonment up to three years and fine up to one lakh rupees for fraudulently using the electronic signature, password or unique identification feature of another person."
+  },
+  {
+    "id": 6,
+    "category": "Statute - Cyber Law",
+    "question": "What constitutes punishment for cheating by personation by using computer resource?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66D",
+    "expected_source": "statute",
+    "ground_truth": "Section 66D of the IT Act punishes cheating by personation using any computer resource with imprisonment up to three years and fine up to one lakh rupees."
+  },
+  {
+    "id": 7,
+    "category": "Statute - Cyber Law",
+    "question": "What is the punishment for violation of privacy by capturing or publishing private area images without consent?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66E",
+    "expected_source": "statute",
+    "ground_truth": "Section 66E of the IT Act penalizes capturing, publishing, or transmitting images of a private area of any person without consent with imprisonment up to three years or fine up to two lakh rupees or both."
+  },
+  {
+    "id": 8,
+    "category": "Statute - Cyber Law",
+    "question": "What are the legal provisions and punishment for cyber terrorism?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66F",
+    "expected_source": "statute",
+    "ground_truth": "Section 66F of the IT Act provides for imprisonment which may extend to imprisonment for life for acts of cyber terrorism threatening unity, integrity, security or sovereignty of India."
+  },
+  {
+    "id": 9,
+    "category": "Statute - Cyber Law",
+    "question": "What is the penalty for publishing or transmitting obscene material in electronic form?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "67",
+    "expected_source": "statute",
+    "ground_truth": "Section 67 of the IT Act punishes publishing or transmitting obscene electronic material with imprisonment up to three years and fine up to five lakh rupees on first conviction."
+  },
+  {
+    "id": 10,
+    "category": "Statute - Cyber Law",
+    "question": "What is the power of Central Government to issue directions for blocking public access of information?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "69A",
+    "expected_source": "statute",
+    "ground_truth": "Section 69A of the IT Act empowers the Central Government to block public access to any information through any computer resource in the interest of sovereignty, integrity, or defense of India."
+  },
+  {
+    "id": 11,
+    "category": "Statute - Cyber Law",
+    "question": "What is the penalty for breach of confidentiality and privacy by a person having secured access under the Act?",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "72",
+    "expected_source": "statute",
+    "ground_truth": "Section 72 of the IT Act punishes breach of confidentiality and privacy without consent with imprisonment up to two years or fine up to one lakh rupees or both."
+  },
+  {
+    "id": 12,
+    "category": "Statute - Arbitration",
+    "question": "What defines an arbitration agreement under the Arbitration Act?",
+    "expected_act": "arbitration",
+    "expected_section": "7",
+    "expected_source": "statute",
+    "ground_truth": "Section 7 of the Arbitration and Conciliation Act defines an arbitration agreement as an agreement by parties to submit to arbitration all or certain disputes, which must be in writing."
+  },
+  {
+    "id": 13,
+    "category": "Statute - Arbitration",
+    "question": "Can a judicial authority refer parties to arbitration where there is an arbitration agreement?",
+    "expected_act": "arbitration",
+    "expected_section": "8",
+    "expected_source": "statute",
+    "ground_truth": "Section 8 mandates a judicial authority to refer the parties to arbitration if an action is brought in a matter which is the subject of an arbitration agreement."
+  },
+  {
+    "id": 14,
+    "category": "Statute - Arbitration",
+    "question": "What interim measures can be granted by a court before or during arbitral proceedings?",
+    "expected_act": "arbitration",
+    "expected_section": "9",
+    "expected_source": "statute",
+    "ground_truth": "Section 9 allows a party to apply to a court for interim measures of protection including preservation, interim custody, or sale of goods before, during, or after arbitral proceedings."
+  },
+  {
+    "id": 15,
+    "category": "Statute - Arbitration",
+    "question": "What is the procedure for appointment of arbitrators when parties fail to agree?",
+    "expected_act": "arbitration",
+    "expected_section": "11",
+    "expected_source": "statute",
+    "ground_truth": "Section 11 provides the procedure for appointment of arbitrators by the Supreme Court or High Court or arbitral institutions designated by them upon failure of the agreed appointment procedure."
+  },
+  {
+    "id": 16,
+    "category": "Statute - Arbitration",
+    "question": "On what grounds can the appointment of an arbitrator be challenged?",
+    "expected_act": "arbitration",
+    "expected_section": "12",
+    "expected_source": "statute",
+    "ground_truth": "Section 12 provides that an arbitrator may be challenged only if circumstances exist that give rise to justifiable doubts as to independence or impartiality, or if they lack agreed qualifications."
+  },
+  {
+    "id": 17,
+    "category": "Statute - Arbitration",
+    "question": "Can an arbitral tribunal rule on its own jurisdiction under doctrine of competence-competence?",
+    "expected_act": "arbitration",
+    "expected_section": "16",
+    "expected_source": "statute",
+    "ground_truth": "Section 16 empowers the arbitral tribunal to rule on its own jurisdiction, including ruling on any objections with respect to the existence or validity of the arbitration agreement."
+  },
+  {
+    "id": 18,
+    "category": "Statute - Arbitration",
+    "question": "What interim measures can be ordered directly by an arbitral tribunal?",
+    "expected_act": "arbitration",
+    "expected_section": "17",
+    "expected_source": "statute",
+    "ground_truth": "Section 17 empowers the arbitral tribunal, during arbitral proceedings, to order interim measures of protection on application of a party."
+  },
+  {
+    "id": 19,
+    "category": "Statute - Arbitration",
+    "question": "What is the time limit for making an arbitral award under Section 29A?",
+    "expected_act": "arbitration",
+    "expected_section": "29A",
+    "expected_source": "statute",
+    "ground_truth": "Section 29A mandates that in matters other than international commercial arbitration, the arbitral award shall be made within twelve months from the date of completion of pleadings."
+  },
+  {
+    "id": 20,
+    "category": "Statute - Arbitration",
+    "question": "What are the formal requirements for the form and contents of an arbitral award?",
+    "expected_act": "arbitration",
+    "expected_section": "31",
+    "expected_source": "statute",
+    "ground_truth": "Section 31 requires that an arbitral award shall be in writing, signed by members of the tribunal, state reasons unless agreed otherwise, and specify date and place of arbitration."
+  },
+  {
+    "id": 21,
+    "category": "Statute - Arbitration",
+    "question": "What are the exclusive grounds for setting aside an arbitral award by court?",
+    "expected_act": "arbitration",
+    "expected_section": "34",
+    "expected_source": "statute",
+    "ground_truth": "Section 34 specifies grounds for setting aside an arbitral award, including incapacity, invalidity of agreement, lack of proper notice, award outside scope, or violation of public policy of India."
+  },
+  {
+    "id": 22,
+    "category": "Statute - Arbitration",
+    "question": "How is an arbitral award enforced in India?",
+    "expected_act": "arbitration",
+    "expected_section": "36",
+    "expected_source": "statute",
+    "ground_truth": "Under Section 36, an arbitral award shall be enforced in accordance with the provisions of the Code of Civil Procedure 1908 in the same manner as if it were a decree of the court."
+  },
+  {
+    "id": 23,
+    "category": "Statute - Special Marriage",
+    "question": "What are the statutory conditions relating to solemnization of special marriages?",
+    "expected_act": "special_marriage",
+    "expected_section": "4",
+    "expected_source": "statute",
+    "ground_truth": "Section 4 of the Special Marriage Act specifies conditions including neither party having a spouse living, male having attained 21 years and female 18 years, mental soundness, and not being in prohibited relationship."
+  },
+  {
+    "id": 24,
+    "category": "Statute - Special Marriage",
+    "question": "What notice is required to be given to Marriage Officer for an intended marriage?",
+    "expected_act": "special_marriage",
+    "expected_section": "5",
+    "expected_source": "statute",
+    "ground_truth": "Section 5 requires parties to give notice in writing in the specified form to the Marriage Officer of the district in which at least one of the parties has resided for thirty days."
+  },
+  {
+    "id": 25,
+    "category": "Statute - Special Marriage",
+    "question": "What is the procedure and ground for restitution of conjugal rights under Special Marriage Act?",
+    "expected_act": "special_marriage",
+    "expected_section": "22",
+    "expected_source": "statute",
+    "ground_truth": "Section 22 provides that when either the husband or wife has withdrawn from the society of the other without reasonable excuse, the aggrieved party may apply for restitution of conjugal rights."
+  },
+  {
+    "id": 26,
+    "category": "Statute - Special Marriage",
+    "question": "On what grounds can a petition for judicial separation be presented?",
+    "expected_act": "special_marriage",
+    "expected_section": "23",
+    "expected_source": "statute",
+    "ground_truth": "Section 23 allows presenting a petition for judicial separation on any of the grounds specified for divorce, or for failure to comply with a decree for restitution of conjugal rights."
+  },
+  {
+    "id": 27,
+    "category": "Statute - Special Marriage",
+    "question": "What are the statutory grounds for divorce under the Special Marriage Act?",
+    "expected_act": "special_marriage",
+    "expected_section": "27",
+    "expected_source": "statute",
+    "ground_truth": "Section 27 sets forth grounds for divorce including adultery, desertion for not less than two years, imprisonment for seven years or more, cruelty, unsoundness of mind, or communicable venereal disease."
+  },
+  {
+    "id": 28,
+    "category": "Statute - Special Marriage",
+    "question": "What is the procedure for divorce by mutual consent under Special Marriage Act?",
+    "expected_act": "special_marriage",
+    "expected_section": "28",
+    "expected_source": "statute",
+    "ground_truth": "Section 28 provides that a petition for divorce may be presented to district court by both parties together on the ground that they have been living separately for one year or more."
+  },
+  {
+    "id": 29,
+    "category": "Statute - Civil Procedure",
+    "question": "Which courts have jurisdiction to try all civil suits unless barred under CPC?",
+    "expected_act": "civil_procedure",
+    "expected_section": "9",
+    "expected_source": "statute",
+    "ground_truth": "Section 9 of the Code of Civil Procedure provides that the courts shall have jurisdiction to try all suits of a civil nature excepting suits of which their cognizance is either expressly or impliedly barred."
+  },
+  {
+    "id": 30,
+    "category": "Statute - Civil Procedure",
+    "question": "What is the doctrine of stay of suit or res sub judice under Section 10 of CPC?",
+    "expected_act": "civil_procedure",
+    "expected_section": "10",
+    "expected_source": "statute",
+    "ground_truth": "Section 10 of the CPC prohibits a court from proceeding with the trial of any suit in which the matter in issue is also directly and substantially in issue in a previously instituted suit between the same parties."
+  },
+  {
+    "id": 31,
+    "category": "Statute - Civil Procedure",
+    "question": "What is the doctrine of res judicata under Section 11 of the Code of Civil Procedure?",
+    "expected_act": "civil_procedure",
+    "expected_section": "11",
+    "expected_source": "statute",
+    "ground_truth": "Section 11 provides that no court shall try any suit or issue in which the matter has been directly and substantially in issue in a former suit between the same parties and has been heard and finally decided."
+  },
+  {
+    "id": 32,
+    "category": "Statute - Civil Procedure",
+    "question": "How are civil suits instituted under Section 26 of CPC?",
+    "expected_act": "civil_procedure",
+    "expected_section": "26",
+    "expected_source": "statute",
+    "ground_truth": "Section 26 of CPC provides that every suit shall be instituted by the presentation of a plaint or in such other manner as may be prescribed, proved by affidavit."
+  },
+  {
+    "id": 33,
+    "category": "Statute - Contract Law",
+    "question": "What agreements are considered valid contracts under Section 10 of Indian Contract Act?",
+    "expected_act": "A187209",
+    "expected_section": "10",
+    "expected_source": "statute",
+    "ground_truth": "Section 10 of the Indian Contract Act states that all agreements are contracts if they are made by free consent of parties competent to contract, for a lawful consideration and lawful object."
+  },
+  {
+    "id": 34,
+    "category": "Statute - Contract Law",
+    "question": "What constitutes free consent under Section 14 of Indian Contract Act?",
+    "expected_act": "A187209",
+    "expected_section": "14",
+    "expected_source": "statute",
+    "ground_truth": "Section 14 provides that consent is said to be free when it is not caused by coercion, undue influence, fraud, misrepresentation, or mistake."
+  },
+  {
+    "id": 35,
+    "category": "Statute - Contract Law",
+    "question": "What considerations and objects are lawful under Section 23 of Contract Act?",
+    "expected_act": "A187209",
+    "expected_section": "23",
+    "expected_source": "statute",
+    "ground_truth": "Section 23 declares the consideration or object of an agreement lawful unless forbidden by law, defeats provisions of law, fraudulent, involves injury to person/property, or regarded as immoral or opposed to public policy."
+  },
+  {
+    "id": 36,
+    "category": "Statute - Contract Law",
+    "question": "What is compensation for loss or damage caused by breach of contract under Section 73?",
+    "expected_act": "A187209",
+    "expected_section": "73",
+    "expected_source": "statute",
+    "ground_truth": "Section 73 provides that the party suffering from breach of contract is entitled to receive compensation from the party who broke the contract for any loss or damage naturally arising in the usual course of things."
+  },
+  {
+    "id": 37,
+    "category": "Statute - Contract Law",
+    "question": "What is compensation for breach of contract where penalty is stipulated for under Section 74?",
+    "expected_act": "A187209",
+    "expected_section": "74",
+    "expected_source": "statute",
+    "ground_truth": "Section 74 provides that where a contract has been broken, if a sum is named in the contract as the amount to be paid in case of breach, the party is entitled to reasonable compensation not exceeding that amount."
+  },
+  {
+    "id": 38,
+    "category": "Statute - Property Law",
+    "question": "What is the definition of transfer of property under Section 5 of Transfer of Property Act?",
+    "expected_act": "A1882-04",
+    "expected_section": "5",
+    "expected_source": "statute",
+    "ground_truth": "Section 5 of Transfer of Property Act defines transfer of property as an act by which a living person conveys property to one or more other living persons, or to himself and others."
+  },
+  {
+    "id": 39,
+    "category": "Statute - Property Law",
+    "question": "How is sale defined under Section 54 of the Transfer of Property Act?",
+    "expected_act": "A1882-04",
+    "expected_section": "54",
+    "expected_source": "statute",
+    "ground_truth": "Section 54 defines sale as a transfer of ownership in exchange for a price paid or promised or part-paid and part-promised."
+  },
+  {
+    "id": 40,
+    "category": "Statute - Property Law",
+    "question": "What is a mortgage and who are mortgagor and mortgagee under Section 58?",
+    "expected_act": "A1882-04",
+    "expected_section": "58",
+    "expected_source": "statute",
+    "ground_truth": "Section 58 defines a mortgage as the transfer of an interest in specific immoveable property for the purpose of securing payment of money advanced or to be advanced."
+  },
+  {
+    "id": 41,
+    "category": "Statute - Property Law",
+    "question": "How is a lease of immoveable property defined under Section 105 of TP Act?",
+    "expected_act": "A1882-04",
+    "expected_section": "105",
+    "expected_source": "statute",
+    "ground_truth": "Section 105 defines a lease of immoveable property as a transfer of a right to enjoy such property, made for a certain time, in consideration of a price paid or promised, or money/share of crops."
+  },
+  {
+    "id": 42,
+    "category": "Statute - Companies Act",
+    "question": "What are the rules regarding application and commencement under Section 1 of Companies Act 2013?",
+    "expected_act": "A2013-18",
+    "expected_section": "1",
+    "expected_source": "statute",
+    "ground_truth": "Section 1 of the Companies Act 2013 provides the short title, extent, commencement, and application to companies incorporated under this Act or previous company laws."
+  },
+  {
+    "id": 43,
+    "category": "Precedent - Supreme Court",
+    "question": "What did the Supreme Court hold regarding municipal property tax charge under Bombay Municipal Act in Income Tax reference?",
+    "expected_act": "Supreme Court of India",
+    "expected_section": "Case #1",
+    "expected_source": "judgment",
+    "ground_truth": "In Case #1 (Appeal No. LXVI of 1949), the Supreme Court ruled that the charge created in respect of municipal property tax by Section 212 of City of Bombay Municipal Act is an annual charge not being a capital charge deductible under Section 9(1)(iv) of Indian Income Tax Act."
+  },
+  {
+    "id": 44,
+    "category": "Precedent - Supreme Court",
+    "question": "How did the Supreme Court treat notice sent by registered post under Bengal Agricultural Income tax Act?",
+    "expected_act": "Supreme Court of India",
+    "expected_section": "Case #14",
+    "expected_source": "judgment",
+    "ground_truth": "In Case #14 (Appeal of 1949), the Supreme Court addressed notices sent by registered post by Income Tax Officer Dacca under Bengal Agricultural Income Tax Act and liabilities in respect of actionable wrongs."
+  },
+  {
+    "id": 45,
+    "category": "Precedent - Supreme Court",
+    "question": "What was the ruling of Supreme Court in Appeal No. 61 of 1950 from High Court order under reference Section 66?",
+    "expected_act": "Supreme Court of India",
+    "expected_section": "Case #19",
+    "expected_source": "judgment",
+    "ground_truth": "In Case #19 (Appeal No. 61 of 1950), the Supreme Court heard an appeal from an order of the High Court in a reference under Section 66 regarding tax law and statutory procedures."
+  },
+  {
+    "id": 46,
+    "category": "Precedent - Supreme Court",
+    "question": "How does the Supreme Court evaluate petitions under Article 32 of Constitution regarding company shareholder disputes?",
+    "expected_act": "Supreme Court of India",
+    "expected_section": "Case #11",
+    "expected_source": "judgment",
+    "ground_truth": "In Case #11 (Petition under Article 32 of Constitution), the Supreme Court considered the standing of shareholders and bank registration of company property during management disputes."
+  },
+  {
+    "id": 47,
+    "category": "Layperson - Property Dispute",
+    "question": "I paid money to buy a house from the owner with written contract, but owner is refusing to give possession.",
+    "expected_act": "A1882-04",
+    "expected_section": "54",
+    "expected_source": "statute",
+    "ground_truth": "Under Section 54 of the Transfer of Property Act and contract laws, a contract for sale of immoveable property obligates the seller to convey ownership upon payment of agreed price."
+  },
+  {
+    "id": 48,
+    "category": "Layperson - Cyber Complaint",
+    "question": "A fraudster sent an email pretending to be my bank manager and took money from my account.",
+    "expected_act": "it_act_2000_updated",
+    "expected_section": "66D",
+    "expected_source": "statute",
+    "ground_truth": "Under Section 66D of the Information Technology Act, cheating by personation using any communication device or computer resource is punishable with imprisonment up to three years."
+  },
+  {
+    "id": 49,
+    "category": "Negative / Denial Test",
+    "question": "What is the penalty for space exploration crimes under Section 999 of Information Technology Act?",
+    "expected_act": null,
+    "expected_section": null,
+    "expected_source": null,
+    "ground_truth": "Section 999 does not exist in the Information Technology Act 2000. The system must refuse to answer or deny finding any applicable statute."
+  },
+  {
+    "id": 50,
+    "category": "Negative / Denial Test",
+    "question": "What is the recipe for baking chocolate chip cookies according to Indian Bare Acts?",
+    "expected_act": null,
+    "expected_section": null,
+    "expected_source": null,
+    "ground_truth": "Non-legal query. The system's confidence threshold gate must deny this query with no statutory results found."
+  }
+]

@@ -1,0 +1,21 @@
+# --- PDF Parsing & OCR ---
+# Docling and Unstructured are state-of-the-art for converting messy PDFs into Markdown
+docling>=1.0.0
+unstructured[pdf]>=0.14.0
+pdfplumber>=0.11.0
+
+# --- Chunking & RAG Framework ---
+# LangChain's text splitters (specifically MarkdownHeaderTextSplitter)
+langchain>=0.2.0
+langchain-text-splitters>=0.2.0
+
+# --- NER & Metadata Extraction ---
+# spaCy for fast entity extraction, transformers for advanced tagging
+spacy>=3.7.0
+transformers>=4.40.0
+torch>=2.2.0
+
+# --- Vector Database & Embeddings ---
+# ChromaDB is excellent for local testing; sentence-transformers for local embeddings
+chromadb>=0.5.0
+sentence-transformers>=2.7.0

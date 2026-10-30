@@ -1,0 +1,12 @@
+db/
+indexes/
+law books/
+legal_rag_env/
+.env
+.env.*
+static/
+static
+.streamlit/
+__pycache__/
+chat_sessions.json
+*.log
