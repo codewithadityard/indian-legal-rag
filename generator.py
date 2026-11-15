@@ -1,60 +1,129 @@
-import ollama # The official Python client for local LLMs
+"""
+Grounded Legal Answer Generator & Citation Grounding Verifier.
+
+Formats hydrated Parent Statutory Sections / Judgments into structured LLM context,
+streams answers via LLMRouter (Groq primary -> Ollama fallback), and audits generated
+section citations against the retrieved chunks to guard against hallucinations.
+"""
+
+import re
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
+from llm_client import LLMResponse, LLMRouter
+
 
 class Generator:
+    def __init__(self, llm_router: Optional[LLMRouter] = None):
+        self.llm = llm_router or LLMRouter()
 
-    def format_context(self,retrieved_chunks):
+    def format_context(self, retrieved_chunks: List[Dict[str, Any]]) -> str:
         """
-        Takes the top chunks returned from FAISS/BM25 and formats them 
-        into a structured string block, injecting our hard-earned metadata.
+        Formats retrieved Parent Sections into a structured prompt block
+        using top-level `chunk['text']` and verified citation metadata.
         """
         context_text = ""
-        for idx, chunk in enumerate(retrieved_chunks):
+        for idx, chunk in enumerate(retrieved_chunks, start=1):
             meta = chunk.get("metadata", {})
-            file_name=meta.get("File_Name","Unknown File")
-            chapter = meta.get("Chapter", "Unknown Chapter")
-            topic = meta.get("Topic", "Unknown Topic")
-            section = meta.get("Section", "Unknown Section")
-            page_number=meta.get("page_number","Unknown Page")
+            file_name = meta.get("File_Name", "Unknown File")
+            act_display = meta.get("display_name") or meta.get("Act_Name", "Unknown Act")
+            chapter = meta.get("Chapter", "N/A")
+            topic = meta.get("Topic", "N/A")
+            section = meta.get("Section", "N/A")
+            page_number = meta.get("start_page") or meta.get("page_number", "N/A")
             text = chunk.get("text", "")
-            
-            # We explicitly label the citations so the LLM can reference them
-            context_text += f"--- Document {idx + 1} ---\n"
-            context_text += f"[Citation: File Name: {file_name}, Page: {page_number} | Chapter: {chapter}, Topic: {topic}, Section: {section}]\n"
+
+            context_text += f"--- Document {idx} ---\n"
+            context_text += (
+                f"[Citation: {act_display} | File: {file_name} | "
+                f"Page: {page_number} | Chapter: {chapter} | Topic: {topic} | Section: {section}]\n"
+            )
             context_text += f"{text}\n\n"
-            
         return context_text
 
-    def build_prompt(self,context, user_query):
-        """
-        Constructs the strict Prompt template to prevent legal hallucinations.
-        Modern LLMs use a "Messages" array (System + User).
-        """
-        system_prompt = (
-            "You are an expert Indian Legal Assistant. Answer the user's question "
-            "using ONLY the provided legal context below. "
-            "If the answer is not contained in the context, say 'I cannot answer this "
-            "based on the provided legal text.' Do not use outside knowledge. "
-            "Always cite the Chapter and Section numbers in your response based on the citations provided."
-            "CRITICAL CITATION RULE:"
-            "At the end of your answer or relevant sentences, cite the source using the exact format:[Citation: <file_name>, Page <page_number>, Section <section>]"
-        )
-        
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {user_query}"}
-        ]
-        return messages
+    def build_prompt(
+        self,
+        context: str,
+        user_query: str,
+        matched_docs: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, str]]:
+        """Constructs strict zero-hallucination system + user messages."""
+        doc_hint = ""
+        if matched_docs:
+            doc_lines = [
+                f"- {m.get('display_name')} (File: {m.get('file_name')}, Page: {m.get('matched_page', 1)})"
+                for m in matched_docs[:3]
+            ]
+            doc_hint = "\nMatched Database PDFs:\n" + "\n".join(doc_lines) + "\n"
 
-    def generate_answer(self,messages, model_name="llama3"):
-        """
-        Sends the prompt to a local LLM running via Ollama.
-        """
-        print(f"Generating answer using {model_name}...")
-        
-        # The .chat() method handles the multi-turn conversational format
-        response = ollama.chat(
-            model=model_name,
-            messages=messages
+        system_prompt = (
+            "You are an authoritative Indian Legal Assistant. Answer the user's question "
+            "using ONLY the provided legal context below. "
+            "If the answer is not contained in the context, state clearly: "
+            "'I cannot answer this based on the provided legal text.' Do not invent outside statutes or penalties. "
+            "For every legal claim, cite the exact Act/Document name, Section or Page number using the format: "
+            "[Citation: <file_name>, Page <page_number>, Section <section>]."
+            f"{doc_hint}"
         )
-        
-        return response['message']['content']
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Legal Context:\n{context}\n\nQuestion: {user_query}"},
+        ]
+
+    def generate_answer(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.1,
+        max_tokens: int = 1024,
+    ) -> LLMResponse:
+        """Non-streaming answer generation via Groq -> Ollama fallback."""
+        return self.llm.chat(messages=messages, temperature=temperature, max_tokens=max_tokens)
+
+    def stream_answer(
+        self,
+        messages: List[Dict[str, str]],
+        temperature: float = 0.1,
+        max_tokens: int = 1200,
+    ) -> Tuple[Generator[str, None, None], Dict[str, Any]]:
+        """Streaming answer generation via Groq -> Ollama fallback."""
+        return self.llm.stream_chat(messages=messages, temperature=temperature, max_tokens=max_tokens)
+
+    def verify_citations_against_context(
+        self,
+        answer_text: str,
+        retrieved_chunks: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """
+        Post-generation guardrail: extracts Section/Article numbers cited in the answer
+        and verifies they actually exist in the retrieved parent chunks.
+        """
+        cited_sections = re.findall(
+            r"\b(?:Section|Sec\.|Article|Art\.)\s*(\d+[A-Za-z]?)\b",
+            answer_text,
+            re.IGNORECASE,
+        )
+        if not cited_sections:
+            return {"grounded": True, "cited_sections": [], "unverified_sections": []}
+
+        ctx_sections = set()
+        combined_context = ""
+        for chunk in retrieved_chunks:
+            meta = chunk.get("metadata", {})
+            sec = str(meta.get("Section", "")).strip().lower()
+            if sec:
+                ctx_sections.add(sec)
+            combined_context += " " + chunk.get("text", "")
+
+        unverified = []
+        for sec in dict.fromkeys(cited_sections):
+            sec_low = sec.lower()
+            in_meta = sec_low in ctx_sections
+            in_text = bool(re.search(rf"\b{re.escape(sec_low)}\b", combined_context, re.IGNORECASE))
+            if not (in_meta or in_text):
+                unverified.append(sec)
+
+        return {
+            "grounded": len(unverified) == 0,
+            "cited_sections": list(dict.fromkeys(cited_sections)),
+            "unverified_sections": unverified,
+        }

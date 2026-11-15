@@ -1,66 +1,71 @@
 """
-Conversational Query Condenser for Indian Legal RAG Assistant:
-Resolves pronouns and context dependencies in multi-turn dialogues
-(e.g., "Why was it struck down?") into standalone legal search queries.
+Conversational Query Condenser for Indian Legal RAG Assistant.
+
+Resolves pronouns and follow-up references in multi-turn dialogues
+(e.g., "What is the punishment for it?") into standalone legal queries
+using LLMRouter (Groq primary -> Ollama local fallback).
 """
 
 import re
-from typing import List, Dict, Any
-import ollama
+from typing import Any, Dict, List, Optional
 
-PRONOUN_PATTERN = re.compile(r'\b(it|this|that|these|those|such|said|its|it\'s|he|she|they|them|above|former|latter)\b', re.IGNORECASE)
+from llm_client import LLMRouter
+
+PRONOUN_PATTERN = re.compile(
+    r"\b(it|this|that|these|those|such|said|its|it's|he|she|they|them|above|former|latter|same)\b",
+    re.IGNORECASE,
+)
 
 
 def needs_condensation(query: str, history_len: int) -> bool:
-    """Checks if the query contains ambiguous context references and has history to resolve."""
+    """Checks if the query contains ambiguous follow-up pronouns and has prior turns."""
     if history_len < 2:
         return False
-    # If the query is very short or has pronouns
     words = query.strip().split()
-    if len(words) <= 7 or PRONOUN_PATTERN.search(query):
-        return True
-    return False
+    return len(words) <= 7 or bool(PRONOUN_PATTERN.search(query))
 
 
-def condense_query(user_query: str, chat_history: List[Dict[str, Any]], model: str = "llama3.1") -> str:
+def condense_query(
+    user_query: str,
+    chat_history: List[Dict[str, Any]],
+    llm_router: Optional[LLMRouter] = None,
+) -> str:
     """
-    Rewrites a follow-up user query into an independent, self-contained legal question.
-    If condensation is not needed or fails, safely falls back to original query.
+    Rewrites a follow-up query into an independent, self-contained legal question.
+    Falls back safely to `user_query` if no prior context needs resolution or LLM fails.
     """
-    # Filter only recent turns (last 3 messages)
-    relevant_turns = chat_history[-3:]
+    relevant_turns = chat_history[-4:]
     if not needs_condensation(user_query, len(relevant_turns)):
         return user_query
 
-    # Format dialogue history
     formatted_dialogue = ""
     for msg in relevant_turns:
-        role = "User" if msg["role"] == "user" else "Assistant"
-        content = msg.get("content", "")[:250]  # truncate assistant text to avoid bloat
+        role = "User" if msg.get("role") == "user" else "Assistant"
+        content = (msg.get("content") or "")[:250]
         formatted_dialogue += f"{role}: {content}\n"
 
-    prompt = f"""You are a legal search query rewriter. 
-Given the chat history and the user's follow-up question, rewrite the follow-up question into a single, standalone legal question that contains all necessary Act names, section numbers, or subject matter from the history.
-Do NOT answer the question. Do NOT add pleasantries. Return ONLY the rewritten question.
+    prompt = (
+        "You are a legal search query rewriter.\n"
+        "Given the chat history and the follow-up question, rewrite the follow-up question "
+        "into a single standalone legal question containing all necessary Act names, section numbers, "
+        "or document titles from the history.\n"
+        "Do NOT answer the question. Return ONLY the rewritten question.\n\n"
+        f"Chat History:\n{formatted_dialogue}\n"
+        f"Follow-up Question: {user_query}\n"
+        "Standalone Question:"
+    )
 
-Chat History:
-{formatted_dialogue}
-
-Follow-up Question: {user_query}
-Standalone Question:"""
-
+    router = llm_router or LLMRouter()
     try:
-        response = ollama.chat(
-            model=model,
+        res = router.chat(
             messages=[{"role": "user", "content": prompt}],
-            options={"temperature": 0.0, "num_predict": 60}
+            temperature=0.0,
+            max_tokens=70,
         )
-        condensed = response.get("message", {}).get("content", "").strip()
-        # Clean up any surrounding quotes
-        condensed = condensed.strip('"').strip("'")
-        if condensed and len(condensed) > 5 and not condensed.startswith("Here"):
+        condensed = res.content.strip().strip('"').strip("'")
+        if condensed and len(condensed) > 5 and not condensed.lower().startswith("here"):
             return condensed
-    except Exception as e:
-        print(f"Query condensation fallback: {e}")
+    except Exception as exc:
+        print(f"Query condensation fallback ({exc}); keeping original query.")
 
     return user_query

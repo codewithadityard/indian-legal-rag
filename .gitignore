@@ -1,12 +1,39 @@
+# Vector Indexes & Local Databases
 db/
 indexes/
+qdrant_storage/
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local PDF Storage
 law books/
-legal_rag_env/
+*.pdf
+
+# Python Virtual Environments & Cache
+legal_rag/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment & Secrets
 .env
 .env.*
+.env.example
+
+# Frontend (entire directory kept local)
+frontend/
+
+# Interview & Notes / Docs
+INTERVIEW_AND_VIVA_GUIDE.md
+README.md
+
+
+# Legacy / Runtime Artifacts
 static/
-static
 .streamlit/
-__pycache__/
 chat_sessions.json
 *.log

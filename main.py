@@ -1,59 +1,61 @@
-from injection import Ingestion
-from indexing import HybridIndexer
-from retriever import HybridRetriever
-from reranker import DocumentReranker
+"""
+Interactive CLI Runner for the Upgraded Indian Legal RAG Pipeline.
+Uses SQLite + Qdrant + BM25 + GuardedHyDE + Groq->Ollama Fallback.
+"""
+
 from generator import Generator
-
-ingestion=Ingestion()
-indexer=HybridIndexer()
-reranker=DocumentReranker()
-generator=Generator()
-
-
-
-
+from guarded_hyde import GuardedHyDERetriever
+from indexing import HybridIndexer
+from llm_client import LLMRouter
+from reranker import DocumentReranker
+from retriever import HybridRetriever
 
 
 def main():
-    # --- PHASE 1: LOAD ONCE ---
-    folder_path = "law books/" # Your PDF folder
-    print("[1/3] Parsing PDFs and building metadata chunks...")
-    documents = ingestion.load_and_parse_folder(folder_path)
-    
-    print("[2/3] Building FAISS and BM25 indices...")
-    indexer.build_indexes(documents)
-    
+    indexer = HybridIndexer()
+    if not indexer.load_indexes():
+        print("No local index found. Run `python build_unified_index.py` first.")
+        return
+
     retriever = HybridRetriever(indexer)
-    print("[3/3] System ready for queries.")
-    print("---------------------------------")
-    
-    # --- PHASE 2: INTERACTIVE CHAT LOOP ---
+    reranker = DocumentReranker()
+    llm_router = LLMRouter()
+    generator = Generator(llm_router=llm_router)
+    pipeline = GuardedHyDERetriever(
+        retriever=retriever,
+        reranker=reranker,
+        concept_generator=llm_router.as_concept_generator(),
+        min_relevance_threshold=0.0,
+    )
+
+    print("Legal RAG CLI Ready (Groq primary -> Ollama fallback). Type 'exit' to quit.")
     while True:
-        # 1. Get the typed input
-        active_query = input("\nAsk a legal question (type 'exit' to quit): ").strip()
-        
-        # 2. Check for exit command
-        if active_query.lower() in ['exit', 'q', 'quit']:
+        query = input("\nAsk a legal question or enter a doc/header (e.g. Mh-02 online src): ").strip()
+        if query.lower() in {"exit", "q", "quit"}:
             break
-        if not active_query:
+        if not query:
             continue
-            
-        try:
-            # 3. Pass active_query to ALL components
-            print(f"\nSearching for: '{active_query}'...")
-            raw_docs = retriever.retrieve(active_query, top_k=10)
-            best_docs = reranker.rerank(active_query, raw_docs, top_k=3)
-            
-            context_string = generator.format_context(best_docs)
-            messages = generator.build_prompt(context_string, active_query)
-            
-            answer = generator.generate_answer(messages, model_name="llama3")
-            
-            print("\n=== RESPONSE ===")
-            print(answer)
-            
-        except Exception as e:
-            print(f"Error processing query: {e}")
+
+        result = pipeline.search_and_verify(query, top_k=10, top_n=3)
+        if result["matched_docs"]:
+            print("\nMatched PDFs:")
+            for m in result["matched_docs"]:
+                print(f"  - {m['display_name']} ({m['file_name']}) -> {m['pdf_url']}")
+
+        if result["denied"]:
+            print(f"\n[DENIED - {result['reason']}]: {result['answer']}")
+            continue
+
+        docs = result["documents"]
+        if not docs:
+            continue
+
+        ctx = generator.format_context(docs)
+        messages = generator.build_prompt(ctx, query, matched_docs=result["matched_docs"])
+        res = generator.generate_answer(messages)
+        print(f"\n=== RESPONSE [{res.provider}:{res.model}] ===")
+        print(res.content)
+
 
 if __name__ == "__main__":
     main()

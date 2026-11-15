@@ -1,238 +1,457 @@
+"""
+Hard-Filtered Hybrid Retriever & Direct Document/Header Resolver.
+
+Combines:
+1. Direct Document & Header Lookup via SQLite (`search_documents_and_headers`)
+   for queries referencing a PDF name, code, or heading (e.g., "Mh-02 online src").
+2. Hard Metadata Pre-Filtering resolved into exact `doc_id` sets and native
+   Qdrant `Filter` payloads before dense vector search and BM25 scoring run.
+3. Child-Level Reciprocal Rank Fusion (RRF) + SQLite Parent Section Hydration.
+"""
+
 import re
-from typing import List, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Set, Union
+
 import numpy as np
-import faiss
-from indexing import HybridIndexer
+
+from config import normalize_lookup_text
+from indexing import HybridIndexer, tokenize_legal_text
 
 
 class HybridRetriever:
+    """Executes hard-filtered Qdrant + BM25 retrieval with Parent-Child hydration."""
+
+    DIRECT_INTENT_PATTERN = re.compile(
+        r"\b(pdf|link|document|doc|file|open|download|show me|give me|where is)\b",
+        re.IGNORECASE,
+    )
+    JUDGMENT_CUE_PATTERN = re.compile(
+        r"\b(supreme court|high court|judgment|judgement|case law|precedent|struck down|quashed|held)\b",
+        re.IGNORECASE,
+    )
+    SECTION_QUERY_PATTERN = re.compile(
+        r"\b(?:sections?|secs?\.?|u/s|articles?|arts?\.?)\s*(\d+[A-Z]?)\b",
+        re.IGNORECASE,
+    )
+
     def __init__(self, indexer: HybridIndexer):
         self.indexer = indexer
-        self.dense_encoder = indexer.dense_encoder
 
-    def _extract_doc_meta_fields(self, meta: dict) -> dict:
-        """
-        Extracts normalized act_name, court, year, and doc_type from document metadata.
-        Supports both pre-indexed metadata and dynamic extraction from filenames/titles.
-        """
-        doc_type = meta.get("doc_type")
-        act_name = meta.get("Act_Name", "")
-        file_name = meta.get("File_Name", "")
-        title = meta.get("title", "")
-        
-        # Determine Court
-        court = meta.get("Court")
-        if not court:
-            if doc_type == "judgment" or "supreme court" in act_name.lower():
-                court = "Supreme Court of India"
-            elif "high court" in title.lower() or "high court" in act_name.lower():
-                court = "High Court"
-            else:
-                court = "Parliament / Central Legislation"
+    @property
+    def dense_encoder(self):
+        return self.indexer.dense_encoder
 
-        # Determine Year
-        year = meta.get("Year")
-        if not year or year == "N/A":
-            full_context = f"{file_name} {act_name} {title}"
-            m = re.search(r'(18\d{2}|19\d{2}|20\d{2})', full_context)
-            if m:
-                year = m.group(1)
-            elif "special_marriage" in full_context.lower():
-                year = "1954"
-            else:
-                year = "N/A"
+    # -----------------------------------------------------------------
+    # DIRECT DOCUMENT / HEADER RESOLUTION & AUTO HARD FILTERING
+    # -----------------------------------------------------------------
+    def build_pdf_url(self, doc_id: str, page_number: Optional[Union[int, str]] = 1) -> str:
+        """Generates the FastAPI PDF deep-link URL jumping straight to `#page=N`."""
+        page_str = str(page_number or 1).strip()
+        anchor = f"#page={page_str}" if page_str.isdigit() and int(page_str) >= 1 else ""
+        return f"/api/documents/{doc_id}/pdf{anchor}"
 
-        # Determine Doc Type
-        if not doc_type:
-            doc_type = "judgment" if ("sc_case" in file_name.lower() or "supreme court" in act_name.lower()) else "statute"
-
-        return {
-            "act_name": act_name,
-            "file_name": file_name,
-            "court": court,
-            "year": str(year),
-            "doc_type": doc_type
-        }
-
-    def matches_facets(
+    def resolve_document_or_header(
         self,
-        meta: dict,
+        query: str,
+        limit: int = 5,
+        min_score: float = 0.58,
+    ) -> List[Dict[str, Any]]:
+        """
+        Checks SQLite `documents` and `document_headers` for matches to `query`.
+        Attaches ready-to-render `pdf_url` links whenever a matching PDF exists.
+        """
+        matches = self.indexer.db.search_documents_and_headers(
+            query=query,
+            limit=limit,
+            min_score=min_score,
+        )
+        enriched = []
+        for m in matches:
+            page = m.get("matched_page") or 1
+            enriched.append({
+                **m,
+                "pdf_url": self.build_pdf_url(m["doc_id"], page),
+            })
+        return enriched
+
+    def is_direct_document_request(self, query: str, matched_docs: List[Dict[str, Any]]) -> bool:
+        """
+        Determines if the user is primarily asking for a PDF file/header link
+        (e.g. 'Mh-02 online src' or 'give me Consumer Protection Act pdf').
+        """
+        if not matched_docs:
+            return False
+        top = matched_docs[0]
+        words = query.strip().split()
+        # Short query naming a file/header OR explicit request for a PDF/link
+        if top["match_score"] >= 0.85 and len(words) <= 6 and not self.SECTION_QUERY_PATTERN.search(query):
+            return True
+        if self.DIRECT_INTENT_PATTERN.search(query) and top["match_score"] >= 0.72:
+            return True
+        return False
+
+    def resolve_allowed_doc_ids(
+        self,
         source_filter: str = "all",
         act_filter: Optional[str] = None,
         court_filter: Optional[str] = None,
-        year_filter: Optional[Union[str, int]] = None
-    ) -> bool:
-        """Evaluates whether a document chunk matches the active metadata pre-filters."""
-        doc_fields = self._extract_doc_meta_fields(meta)
+        year_filter: Optional[Union[str, int]] = None,
+        doc_ids: Optional[List[str]] = None,
+    ) -> Optional[Set[str]]:
+        """
+        Resolves explicit facet/act/document filters via SQLite into an exact `doc_id` set
+        so both Qdrant (`MatchAny`) and BM25 apply identical deterministic hard filters.
+        Returns `None` only when NO document-level filters are active.
+        """
+        has_doc_facets = any([
+            bool(doc_ids),
+            source_filter and source_filter != "all",
+            bool(act_filter),
+            bool(court_filter),
+            bool(year_filter),
+        ])
+        if not has_doc_facets:
+            return None
 
-        # 1. Source filter ('all', 'statute', 'judgment')
+        candidate_docs = self.indexer.db.list_documents(
+            doc_type=source_filter if source_filter and source_filter != "all" else None
+        )
+        allowed: Set[str] = set()
+        explicit_set = set(doc_ids) if doc_ids else None
+        act_norm_needle = normalize_lookup_text(act_filter) if act_filter else ""
+        act_raw_needle = (act_filter or "").lower().strip()
+        court_needle = (court_filter or "").lower().strip()
+        year_needle = str(year_filter).strip() if year_filter else ""
+
+        for doc in candidate_docs:
+            did = doc["doc_id"]
+            if explicit_set is not None and did not in explicit_set:
+                continue
+            if act_filter:
+                haystack_raw = f"{doc['file_name']} {doc['act_name']} {doc['display_name']}".lower()
+                haystack_norm = doc.get("normalized_name", "")
+                if act_raw_needle not in haystack_raw and (
+                    not act_norm_needle or act_norm_needle not in haystack_norm
+                ):
+                    continue
+            if court_filter:
+                doc_court = (doc.get("court") or "").lower()
+                if court_needle not in doc_court:
+                    continue
+            if year_filter:
+                if str(doc.get("year") or "") != year_needle:
+                    continue
+            allowed.add(did)
+
+        return allowed
+
+    def _build_qdrant_filter(
+        self,
+        allowed_doc_ids: Optional[Set[str]] = None,
+        source_filter: str = "all",
+        section_filter: Optional[str] = None,
+        court_filter: Optional[str] = None,
+        year_filter: Optional[Union[str, int]] = None,
+    ):
+        """Constructs a native Qdrant `Filter` for hard pre-filtering before ANN search."""
+        from qdrant_client.models import FieldCondition, Filter, MatchAny, MatchValue
+
+        conditions = []
+        if allowed_doc_ids is not None:
+            conditions.append(
+                FieldCondition(key="doc_id", match=MatchAny(any=sorted(allowed_doc_ids)))
+            )
         if source_filter and source_filter != "all":
-            if doc_fields["doc_type"] != source_filter:
-                return False
-
-        # 2. Act_Name filter (case-insensitive substring)
-        if act_filter:
-            act_needle = act_filter.lower().strip()
-            if act_needle not in doc_fields["act_name"].lower() and act_needle not in doc_fields["file_name"].lower():
-                return False
-
-        # 3. Court filter (e.g. 'Supreme Court', 'High Court', 'Parliament')
+            conditions.append(
+                FieldCondition(key="doc_type", match=MatchValue(value=source_filter))
+            )
+        if section_filter:
+            sec_clean = str(section_filter).lower().replace("section", "").strip()
+            conditions.append(
+                FieldCondition(key="section_norm", match=MatchValue(value=sec_clean))
+            )
         if court_filter:
-            court_needle = court_filter.lower().strip()
-            if court_needle not in doc_fields["court"].lower():
-                return False
-
-        # 4. Year filter (e.g. 2000, '2013', '1949')
+            conditions.append(
+                FieldCondition(key="court_norm", match=MatchValue(value=court_filter.lower().strip()))
+            )
         if year_filter:
-            year_needle = str(year_filter).strip()
-            if year_needle != doc_fields["year"]:
-                return False
+            conditions.append(
+                FieldCondition(key="year", match=MatchValue(value=str(year_filter).strip()))
+            )
 
+        return Filter(must=conditions) if conditions else None
+
+    def _matches_child_facets(
+        self,
+        child_doc: Dict[str, Any],
+        allowed_doc_ids: Optional[Set[str]] = None,
+        source_filter: str = "all",
+        section_filter: Optional[str] = None,
+        court_filter: Optional[str] = None,
+        year_filter: Optional[Union[str, int]] = None,
+    ) -> bool:
+        """Evaluates identical hard filter constraints on BM25 child candidates."""
+        meta = child_doc.get("metadata", {})
+        if allowed_doc_ids is not None:
+            if meta.get("doc_id") not in allowed_doc_ids:
+                return False
+        if source_filter and source_filter != "all":
+            if meta.get("doc_type") != source_filter:
+                return False
+        if section_filter:
+            sec_clean = str(section_filter).lower().replace("section", "").strip()
+            doc_sec = str(meta.get("Section", "")).lower().replace("section", "").strip()
+            if doc_sec != sec_clean:
+                return False
+        if court_filter:
+            if court_filter.lower().strip() not in str(meta.get("Court", "")).lower():
+                return False
+        if year_filter:
+            if str(meta.get("Year", "")).strip() != str(year_filter).strip():
+                return False
         return True
+
+    def infer_auto_hard_filters(
+        self,
+        query: str,
+        explicit_doc_ids: Optional[List[str]] = None,
+        explicit_act_filter: Optional[str] = None,
+        explicit_source_filter: str = "all",
+    ) -> Dict[str, Any]:
+        """
+        Determines if a query implicitly targets a specific document/header (e.g., 'Mh-02 online src')
+        so we apply hard filtering automatically when the user didn't pick UI filters manually.
+        """
+        matched_docs = self.resolve_document_or_header(query, limit=5, min_score=0.58)
+        auto_doc_ids = list(explicit_doc_ids) if explicit_doc_ids else None
+
+        if (
+            auto_doc_ids is None
+            and not explicit_act_filter
+            and explicit_source_filter == "all"
+            and matched_docs
+        ):
+            top = matched_docs[0]
+            # Apply automatic hard filter when there is a high-confidence doc/header match
+            # and the user isn't asking for Supreme Court case law alongside an Act name.
+            if top["match_score"] >= 0.80 and not (
+                top["doc_type"] == "statute" and self.JUDGMENT_CUE_PATTERN.search(query)
+            ):
+                auto_doc_ids = [
+                    m["doc_id"] for m in matched_docs
+                    if m["match_score"] >= max(0.80, top["match_score"] - 0.08)
+                ]
+
+        return {
+            "matched_docs": matched_docs,
+            "auto_doc_ids": auto_doc_ids,
+            "is_direct_doc_request": self.is_direct_document_request(query, matched_docs),
+        }
+
+    # -----------------------------------------------------------------
+    # QDRANT + BM25 HYBRID RETRIEVAL & PARENT HYDRATION
+    # -----------------------------------------------------------------
+    def _search_qdrant(
+        self,
+        query_vector: List[float],
+        limit: int,
+        qdrant_filter: Any = None,
+    ) -> List[Dict[str, Any]]:
+        """Executes dense vector search in Qdrant with optional native payload filter."""
+        client = self.indexer.qdrant_client
+        if not client.collection_exists(self.indexer.collection_name):
+            return []
+
+        response = client.query_points(
+            collection_name=self.indexer.collection_name,
+            query=query_vector,
+            query_filter=qdrant_filter,
+            limit=limit,
+            with_payload=True,
+        )
+        points = getattr(response, "points", response)
+        hits = []
+        for pt in points:
+            payload = getattr(pt, "payload", {}) or {}
+            hits.append({
+                "child_id": payload.get("child_id"),
+                "parent_id": payload.get("parent_id"),
+                "raw_text": payload.get("raw_text", ""),
+                "child_type": payload.get("child_type", "clause"),
+                "start_page": payload.get("start_page", 1),
+                "score": float(getattr(pt, "score", 0.0) or 0.0),
+                "payload": payload,
+            })
+        return hits
+
+    def _hydrate_parents(
+        self,
+        sorted_parents: List[tuple],
+        parent_matched_children: Dict[str, Dict[str, Any]],
+        top_k: int,
+    ) -> List[Dict[str, Any]]:
+        """Hydrates top parent IDs from SQLite (with in-memory fallback) and attaches PDF deep-links."""
+        top_pids = [pid for pid, _ in sorted_parents[:top_k]]
+        hydrated_map = self.indexer.db.get_parent_chunks_by_ids(top_pids)
+
+        # Fallback to in-memory parent_documents if needed
+        mem_parents = getattr(self.indexer, "parent_documents", {})
+
+        results: List[Dict[str, Any]] = []
+        for pid, score in sorted_parents[:top_k]:
+            parent_doc = hydrated_map.get(pid) or mem_parents.get(pid)
+            if not parent_doc:
+                continue
+
+            parent_copy = dict(parent_doc)
+            meta = dict(parent_copy.get("metadata", {}))
+            best_child = parent_matched_children.get(pid, {})
+            doc_id = parent_copy.get("doc_id") or meta.get("doc_id")
+            start_page = meta.get("start_page") or meta.get("page_number") or 1
+
+            meta["pdf_url"] = self.build_pdf_url(doc_id, start_page) if doc_id else ""
+            parent_copy["metadata"] = meta
+            parent_copy["matched_child_snippet"] = best_child.get("raw_text", "")
+            parent_copy["matched_child_type"] = best_child.get("child_type", "clause")
+            parent_copy["retrieval_score"] = float(score)
+            parent_copy["pdf_url"] = meta["pdf_url"]
+            results.append(parent_copy)
+
+        return results
 
     def retrieve(
         self,
         query: str,
         top_k: int = 10,
         rrf_k: int = 60,
-        return_parents: bool = True,
-        source_filter: str = "all",                # 'all', 'statute', or 'judgment'
-        act_filter: Optional[str] = None,          # e.g., 'IT Act', 'Arbitration', 'A2013-18'
-        court_filter: Optional[str] = None,        # e.g., 'Supreme Court', 'High Court'
-        year_filter: Optional[Union[str, int]] = None  # e.g., 2000, 1996, '1949'
-    ) -> List[Dict]:
+        source_filter: str = "all",
+        act_filter: Optional[str] = None,
+        court_filter: Optional[str] = None,
+        year_filter: Optional[Union[str, int]] = None,
+        section_filter: Optional[str] = None,
+        doc_ids: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """
-        Executes true Pre-Metadata Filtering (Faceted Search) across Child Chunks
-        before dense vector search and sparse keyword search run.
-        Resolves and deduplicates top results back to complete Parent Statutory Sections / Case Judgments.
+        Executes hard-filtered Hybrid Search (Qdrant Dense + BM25 Sparse) over Child Chunks,
+        fuses via RRF, and hydrates complete Parent Statutory Sections / Judgments from SQLite.
         """
-        child_docs = getattr(self.indexer, "child_documents", []) or self.indexer.documents
-        parent_map = getattr(self.indexer, "parent_documents", {})
+        child_docs = getattr(self.indexer, "child_documents", [])
 
-        # -------------------------------------------------------------
-        # STEP 1: PRE-FILTER EVALUATION (Faceted Search Mask)
-        # -------------------------------------------------------------
-        has_facets = (
-            (source_filter and source_filter != "all") or
-            bool(act_filter) or
-            bool(court_filter) or
-            bool(year_filter)
+        # 1. Resolve hard filter doc_id set
+        allowed_doc_ids = self.resolve_allowed_doc_ids(
+            source_filter=source_filter,
+            act_filter=act_filter,
+            court_filter=court_filter,
+            year_filter=year_filter,
+            doc_ids=doc_ids,
+        )
+        if allowed_doc_ids is not None and len(allowed_doc_ids) == 0:
+            print(" -> Hard pre-filter matched 0 documents. Returning empty result.")
+            return []
+
+        has_any_filter = (
+            allowed_doc_ids is not None
+            or bool(section_filter)
+            or (source_filter and source_filter != "all")
+            or bool(court_filter)
+            or bool(year_filter)
         )
 
-        allowed_indices = None
-        if has_facets and child_docs:
-            allowed_indices = [
-                idx for idx, doc in enumerate(child_docs)
-                if self.matches_facets(doc.get("metadata", {}), source_filter, act_filter, court_filter, year_filter)
-            ]
-            if not allowed_indices:
-                print(f" -> Pre-filter yielded 0 matching candidate documents. Returning empty result.")
-                return []
-            print(f" -> Faceted Pre-filter narrowed search to {len(allowed_indices)} / {len(child_docs)} child chunks.")
+        # 2. Sparse BM25 Search with hard mask
+        bm25_hits: List[Dict[str, Any]] = []
+        num_candidates = max(top_k * 4, 30)
 
-        num_candidates = min(
-            len(allowed_indices) if allowed_indices is not None else len(child_docs),
-            max(top_k * 4, 30)
+        if self.indexer.bm25_index is not None and child_docs:
+            if has_any_filter:
+                allowed_indices = [
+                    idx for idx, c in enumerate(child_docs)
+                    if self._matches_child_facets(
+                        c,
+                        allowed_doc_ids=allowed_doc_ids,
+                        source_filter=source_filter,
+                        section_filter=section_filter,
+                        court_filter=court_filter,
+                        year_filter=year_filter,
+                    )
+                ]
+            else:
+                allowed_indices = list(range(len(child_docs)))
+
+            if allowed_indices:
+                tokenized_query = tokenize_legal_text(query)
+                bm25_scores = np.array(
+                    self.indexer.bm25_index.get_scores(tokenized_query),
+                    dtype=float,
+                    copy=True,
+                )
+                if has_any_filter:
+                    mask = np.ones(len(bm25_scores), dtype=bool)
+                    mask[allowed_indices] = False
+                    bm25_scores[mask] = -1e9
+
+                sorted_idx = np.argsort(bm25_scores)[::-1][:num_candidates]
+                for idx in sorted_idx:
+                    if bm25_scores[idx] <= -1e8:
+                        continue
+                    c = child_docs[idx]
+                    bm25_hits.append({
+                        "child_id": c.get("id"),
+                        "parent_id": c.get("parent_id") or c.get("metadata", {}).get("parent_id"),
+                        "raw_text": c.get("raw_text", ""),
+                        "child_type": c.get("child_type", "clause"),
+                    })
+
+        # 3. Dense Qdrant Search with native hard Filter
+        qdrant_filter = self._build_qdrant_filter(
+            allowed_doc_ids=allowed_doc_ids,
+            source_filter=source_filter,
+            section_filter=section_filter,
+            court_filter=court_filter,
+            year_filter=year_filter,
+        )
+        query_vector = self.dense_encoder.encode(
+            [query], normalize_embeddings=True, convert_to_numpy=True
+        )[0].tolist()
+        dense_hits = self._search_qdrant(
+            query_vector=query_vector,
+            limit=num_candidates,
+            qdrant_filter=qdrant_filter,
         )
 
-        # -------------------------------------------------------------
-        # STEP 2: SPARSE RETRIEVAL (BM25 with Pre-Filter Mask)
-        # -------------------------------------------------------------
-        tokenized_query = query.lower().split()
-        bm25_scores = np.array(self.indexer.bm25_index.get_scores(tokenized_query), copy=True)
-        
-        if allowed_indices is not None:
-            # Mask out non-matching document scores so they cannot be selected
-            mask = np.ones(len(bm25_scores), dtype=bool)
-            mask[allowed_indices] = False
-            bm25_scores[mask] = -1e9
+        # 4. Child-Level RRF + Parent Aggregation
+        rrf_by_child: Dict[str, float] = {}
+        child_meta_map: Dict[str, Dict[str, Any]] = {}
 
-        sparse_top_indices = np.argsort(bm25_scores)[::-1][:num_candidates]
-        sparse_top_indices = [idx for idx in sparse_top_indices if bm25_scores[idx] > -1e8]
+        for rank, hit in enumerate(bm25_hits):
+            cid = hit.get("child_id")
+            if not cid:
+                continue
+            rrf_by_child[cid] = rrf_by_child.get(cid, 0.0) + (1.0 / (rrf_k + rank + 1))
+            child_meta_map[cid] = hit
 
-        # -------------------------------------------------------------
-        # STEP 3: DENSE RETRIEVAL (FAISS with IDSelectorArray Pre-Filter)
-        # -------------------------------------------------------------
-        query_vector = self.dense_encoder.encode([query], convert_to_numpy=True)
-        faiss.normalize_L2(query_vector)
+        for rank, hit in enumerate(dense_hits):
+            cid = hit.get("child_id")
+            if not cid:
+                continue
+            rrf_by_child[cid] = rrf_by_child.get(cid, 0.0) + (1.0 / (rrf_k + rank + 1))
+            if cid not in child_meta_map:
+                child_meta_map[cid] = hit
 
-        if allowed_indices is not None:
-            sel = faiss.IDSelectorArray(np.array(allowed_indices, dtype=np.int64))
-            search_params = faiss.SearchParameters(sel=sel)
-            distances, dense_top_indices_2d = self.indexer.faiss_index.search(
-                query_vector, num_candidates, params=search_params
-            )
-        else:
-            distances, dense_top_indices_2d = self.indexer.faiss_index.search(query_vector, num_candidates)
+        sorted_children = sorted(rrf_by_child.items(), key=lambda x: x[1], reverse=True)
 
-        dense_top_indices = [idx for idx in dense_top_indices_2d[0] if idx >= 0]
+        parent_scores: Dict[str, float] = {}
+        parent_matched_children: Dict[str, Dict[str, Any]] = {}
+        for cid, child_rrf in sorted_children:
+            c_info = child_meta_map[cid]
+            pid = c_info.get("parent_id")
+            if not pid:
+                continue
+            if pid not in parent_scores:
+                parent_scores[pid] = child_rrf
+                parent_matched_children[pid] = c_info
+            else:
+                # Multi-clause match boost when multiple sub-clauses of same section hit
+                parent_scores[pid] += child_rrf * 0.4
 
-        # -------------------------------------------------------------
-        # STEP 4: RECIPROCAL RANK FUSION (RRF at Child Level)
-        # -------------------------------------------------------------
-        rrf_scores = {}
-
-        for rank, child_idx in enumerate(sparse_top_indices):
-            rrf_scores[child_idx] = rrf_scores.get(child_idx, 0.0) + (1.0 / (rrf_k + rank + 1))
-
-        for rank, child_idx in enumerate(dense_top_indices):
-            rrf_scores[child_idx] = rrf_scores.get(child_idx, 0.0) + (1.0 / (rrf_k + rank + 1))
-
-        sorted_child_indices = sorted(rrf_scores.items(), key=lambda item: item[1], reverse=True)
-
-        # -------------------------------------------------------------
-        # STEP 5: PARENT RESOLUTION & SCORE AGGREGATION
-        # -------------------------------------------------------------
-        if return_parents and parent_map and child_docs:
-            parent_scores = {}
-            parent_matched_children = {}
-
-            for child_idx, child_rrf in sorted_child_indices:
-                if child_idx >= len(child_docs):
-                    continue
-                child_doc = child_docs[child_idx]
-                parent_id = child_doc.get("parent_id")
-
-                if parent_id and parent_id in parent_map:
-                    if parent_id not in parent_scores:
-                        parent_scores[parent_id] = child_rrf
-                        parent_matched_children[parent_id] = child_doc
-                    else:
-                        # Multi-clause match boost
-                        parent_scores[parent_id] += child_rrf * 0.4
-                else:
-                    fallback_id = f"child_{child_idx}"
-                    parent_scores[fallback_id] = child_rrf
-                    parent_matched_children[fallback_id] = child_doc
-
-            # Sort resolved parents by score
-            sorted_parents = sorted(parent_scores.items(), key=lambda item: item[1], reverse=True)
-
-            fused_documents = []
-            for pid, score in sorted_parents[:top_k]:
-                if pid in parent_map:
-                    parent_doc = dict(parent_map[pid])
-                    best_child = parent_matched_children[pid]
-                    doc_meta = self._extract_doc_meta_fields(parent_doc["metadata"])
-                    parent_doc["metadata"]["Court"] = doc_meta["court"]
-                    parent_doc["metadata"]["Year"] = doc_meta["year"]
-                    parent_doc["matched_child_snippet"] = best_child.get("raw_text", "")
-                    parent_doc["matched_child_type"] = best_child.get("child_type", "clause")
-                    parent_doc["retrieval_score"] = score
-                    fused_documents.append(parent_doc)
-                else:
-                    fused_documents.append(parent_matched_children[pid])
-
-            return fused_documents
-
-        # Legacy fallback
-        fused_documents = []
-        for doc_idx, score in sorted_child_indices[:top_k]:
-            if doc_idx < len(self.indexer.documents):
-                fused_documents.append(self.indexer.documents[doc_idx])
-
-        return fused_documents
-
-
-
-    
+        sorted_parents = sorted(parent_scores.items(), key=lambda x: x[1], reverse=True)
+        return self._hydrate_parents(sorted_parents, parent_matched_children, top_k=top_k)

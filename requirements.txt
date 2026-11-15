@@ -1,21 +1,32 @@
-# --- PDF Parsing & OCR ---
-# Docling and Unstructured are state-of-the-art for converting messy PDFs into Markdown
-docling>=1.0.0
-unstructured[pdf]>=0.14.0
-pdfplumber>=0.11.0
+# --- Web Backend (FastAPI & Server) ---
+fastapi
+uvicorn[standard]>=0.20.0
+pydantic>=2.0.0
+python-multipart>=0.0.6
 
-# --- Chunking & RAG Framework ---
-# LangChain's text splitters (specifically MarkdownHeaderTextSplitter)
-langchain>=0.2.0
-langchain-text-splitters>=0.2.0
+# --- LLM Inference (Groq Primary + Ollama Local Fallback) ---
+groq>=0.9.0
+ollama>=0.2.0
 
-# --- NER & Metadata Extraction ---
-# spaCy for fast entity extraction, transformers for advanced tagging
-spacy>=3.7.0
-transformers>=4.40.0
-torch>=2.2.0
+# --- Vector Database & Hybrid Retrieval ---
+qdrant-client>=1.8.0
+sentence-transformers>=2.2.0
+torch>=2.0.0
+rank-bm25>=0.2.2
+numpy>=1.24.0
 
-# --- Vector Database & Embeddings ---
-# ChromaDB is excellent for local testing; sentence-transformers for local embeddings
-chromadb>=0.5.0
-sentence-transformers>=2.7.0
+# --- PDF Parsing & Legal Datasets ---
+pymupdf>=1.23.0
+langchain-community>=0.0.30
+datasets>=2.18.0
+
+# --- Observability & Configuration ---
+langfuse>=2.30.0
+python-dotenv>=1.0.0
+
+# --- Testing & HTTP Client ---
+pytest>=7.4.0
+httpx>=0.25.0
+
+# --- Legacy UI (Optional: for app.py Streamlit prototype) ---
+streamlit>=1.30.0

@@ -1,12 +1,13 @@
 """
 Court Judgment Ingestion Adapter:
-Loads real Indian Supreme Court judgments, decomposes them into
-Parent-Child chunks, and integrates with the HybridIndexer.
+Loads Indian Supreme Court judgments, decomposes them into Parent-Child chunks,
+and produces document + header metadata compatible with SQLite + Qdrant + BM25.
 """
 
 import re
-from typing import Dict, List, Optional
-from datasets import load_dataset
+from typing import Any, Dict, List
+
+from database import make_doc_id
 
 
 class CourtJudgmentLoader:
@@ -15,65 +16,97 @@ class CourtJudgmentLoader:
         self.dataset = None
 
     def load_dataset(self):
-        """Loads and caches the open Indian court judgments dataset."""
+        """Loads the Hugging Face Indian court judgments dataset lazily."""
+        try:
+            from datasets import load_dataset
+        except ImportError as exc:
+            raise ImportError(
+                "The 'datasets' library is required to load Hugging Face judgments. Run: pip install datasets"
+            ) from exc
+
         print(f"Loading Indian Court Judgments from Hugging Face ({self.dataset_name})...")
         self.dataset = load_dataset(self.dataset_name, split="train")
-        print(self.dataset)
         print(f"-> Successfully accessed {len(self.dataset)} total Supreme Court judgments!")
         return self.dataset
 
-    def parse_judgments(self, max_cases: int = 25) -> Dict:
+    def parse_judgments(self, max_cases: int = 25) -> Dict[str, Any]:
         """
         Parses `max_cases` judgments into:
-        1. Parent Case Documents (full text + metadata + summary)
-        2. Child Paragraph Chunks (fine-grained paragraphs + summary chunk)
+        - `documents`: Virtual document registry entries per case
+        - `headers_by_doc`: Case title & citation headers for direct lookup
+        - `parents`: Parent case documents
+        - `children`: Fine-grained summary & paragraph child chunks
         """
         if self.dataset is None:
             self.load_dataset()
 
-        parent_map = {}
-        all_children = []
+        documents: List[Dict[str, Any]] = []
+        headers_by_doc: Dict[str, List[Dict[str, Any]]] = {}
+        parent_map: Dict[str, Dict[str, Any]] = {}
+        all_children: List[Dict[str, Any]] = []
 
-        print(f"\nProcessing {max_cases} Supreme Court judgments into Parent-Child chunks...")
+        print(f"\nProcessing up to {max_cases} Supreme Court judgments into Parent-Child chunks...")
 
         for idx, item in enumerate(self.dataset):
             if idx >= max_cases:
                 break
 
             case_id = str(item.get("ID", idx + 1))
-            judgment_text = item.get("Judgment", "").strip()
-            summary_text = item.get("Summary", "").strip()
+            judgment_text = (item.get("Judgment") or "").strip()
+            summary_text = (item.get("Summary") or "").strip()
 
-            # Extract title / appeal line if present
-            first_line = judgment_text.split("\n")[0][:120].strip()
+            first_line = judgment_text.split("\n")[0][:120].strip() if judgment_text else ""
             title = first_line if first_line else f"Supreme Court Case #{case_id}"
-
+            file_name = f"SC_Case_{case_id}"
+            doc_id = make_doc_id(file_name)
             parent_id = f"sc_judgment_{case_id}"
 
-            # ---------------------------------------------------------
-            # 1. PARENT DOCUMENT (Full Judgment & Case Metadata)
-            # ---------------------------------------------------------
+            year_match = re.search(r"(19\d{2}|20\d{2})", f"{title} {judgment_text[:800]}")
+            year = year_match.group(1) if year_match else "N/A"
+
+            doc_record = {
+                "doc_id": doc_id,
+                "file_name": file_name,
+                "act_name": "Supreme Court of India",
+                "display_name": f"SC Judgment #{case_id}: {title[:70]}",
+                "doc_type": "judgment",
+                "court": "Supreme Court of India",
+                "year": year if year != "N/A" else None,
+                "page_count": 1,
+                "file_size_bytes": len(judgment_text.encode("utf-8")),
+                "file_path": None,
+            }
+            documents.append(doc_record)
+            headers_by_doc[doc_id] = [
+                {"header_text": title, "header_level": "title", "page_number": 1},
+                {"header_text": f"Case #{case_id}", "header_level": "case_id", "page_number": 1},
+            ]
+
             parent_doc = {
                 "id": parent_id,
+                "doc_id": doc_id,
                 "doc_type": "judgment",
                 "text": judgment_text,
                 "summary": summary_text,
                 "metadata": {
+                    "doc_id": doc_id,
                     "Act_Name": "Supreme Court of India",
-                    "File_Name": f"SC_Case_{case_id}",
+                    "display_name": doc_record["display_name"],
+                    "File_Name": file_name,
                     "Section": f"Case #{case_id}",
                     "Chapter": "Judicial Precedent",
-                    "page_number": "N/A",
+                    "Court": "Supreme Court of India",
+                    "Year": year,
+                    "start_page": 1,
+                    "end_page": 1,
+                    "page_number": 1,
                     "title": title,
                     "doc_type": "judgment",
-                    "case_id": case_id
-                }
+                    "case_id": case_id,
+                },
             }
             parent_map[parent_id] = parent_doc
 
-            # ---------------------------------------------------------
-            # 2. CHILD CHUNK A: Case Summary (High-Density Ratio Chunk)
-            # ---------------------------------------------------------
             if summary_text:
                 summary_child_id = f"{parent_id}_c_summary"
                 summary_header = f"[Supreme Court of India | Case #{case_id}: {title} | Legal Ratio Summary]\n"
@@ -87,17 +120,16 @@ class CourtJudgmentLoader:
                         **parent_doc["metadata"],
                         "parent_id": parent_id,
                         "child_id": summary_child_id,
-                        "child_type": "ratio_summary"
-                    }
+                        "child_type": "ratio_summary",
+                    },
                 })
 
-            # ---------------------------------------------------------
-            # 3. CHILD CHUNKS B: Paragraph Windows (200-400 words)
-            # ---------------------------------------------------------
-            # Split judgment text on double-newlines or paragraph boundaries
-            raw_paragraphs = [p.strip() for p in re.split(r"\n\s*\n|\.\s{2,}", judgment_text) if len(p.strip()) > 100]
-
-            for c_idx, para in enumerate(raw_paragraphs[:15]):  # Keep top 15 key paragraphs per case
+            raw_paragraphs = [
+                p.strip()
+                for p in re.split(r"\n\s*\n|\.\s{2,}", judgment_text)
+                if len(p.strip()) > 100
+            ]
+            for c_idx, para in enumerate(raw_paragraphs[:15]):
                 child_id = f"{parent_id}_c{c_idx}"
                 header = f"[Supreme Court of India | Case #{case_id} | Paragraph {c_idx + 1}]\n"
                 all_children.append({
@@ -110,64 +142,17 @@ class CourtJudgmentLoader:
                         **parent_doc["metadata"],
                         "parent_id": parent_id,
                         "child_id": child_id,
-                        "child_type": "judgment_paragraph"
-                    }
+                        "child_type": "judgment_paragraph",
+                    },
                 })
 
-        print(f"-> Judgment Ingestion Complete! Extracted {len(parent_map)} Parent Judgments and {len(all_children)} granular Child Chunks.")
+        print(
+            f"-> Judgment Ingestion Complete: {len(parent_map)} Parent Judgments, "
+            f"{len(all_children)} Child Chunks."
+        )
         return {
+            "documents": documents,
+            "headers_by_doc": headers_by_doc,
             "parents": parent_map,
-            "children": all_children
+            "children": all_children,
         }
-
-
-# =====================================================================
-# VERIFICATION & RETRIEVAL TEST SCRIPT
-# =====================================================================
-if __name__ == "__main__":
-    from indexing import HybridIndexer
-    from retriever import HybridRetriever
-    from reranker import DocumentReranker
-
-    loader = CourtJudgmentLoader()
-    # Ingest 15 sample Supreme Court cases
-    data = loader.parse_judgments(max_cases=15)
-
-    print("\n" + "=" * 60)
-    print("1. CHECKING EXTRACTED DATA STRUCTURE:")
-    sample_pid = list(data["parents"].keys())[0]
-    sample_parent = data["parents"][sample_pid]
-    print(f"Sample Parent ID: {sample_pid}")
-    print(f"Title: {sample_parent['metadata']['title']}")
-    print(f"Summary Preview:\n{sample_parent['summary'][:300]}...")
-    print(f"\nTotal Child Chunks: {len(data['children'])}")
-    print(f"Sample Child [0] Preview:\n{data['children'][0]['text'][:250]}...")
-
-    print("\n" + "=" * 60)
-    print("2. BUILDING FAISS & BM25 INDEX OVER JUDGMENTS:")
-    indexer = HybridIndexer()
-    indexer.build_indexes(data)
-
-    print("\n" + "=" * 60)
-    print("3. TESTING RETRIEVAL ACROSS SUPREME COURT PRECEDENTS:")
-    retriever = HybridRetriever(indexer)
-    reranker = DocumentReranker()
-
-    test_queries = [
-        "property tax charge under municipal act",
-        "income tax appeal and reference under section 66"
-    ]
-
-    for q in test_queries:
-        print(f"\nQuery: '{q}'")
-        results = retriever.retrieve(q, top_k=3)
-        print(f"Retrieved {len(results)} parent judgments.")
-        for idx, doc in enumerate(results):
-            meta = doc["metadata"]
-            print(f"  [{idx+1}] {meta.get('Act_Name')} - {meta.get('Section')} (Title: {meta.get('title')[:60]}...)")
-            print(f"      Matched Child: {repr(doc.get('matched_child_snippet', '')[:120])}")
-            print(f"      Score: {doc.get('retrieval_score', 0):.4f}")
-
-        # Re-rank test
-        reranked = reranker.rerank(q, results, top_k=2)
-        print(f"  -> Top Reranked Case: {reranked[0]['metadata'].get('Section')}")
