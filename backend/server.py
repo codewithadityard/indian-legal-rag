@@ -7,8 +7,9 @@ Run locally with:
 
 import json
 import os
+import time
 from contextlib import asynccontextmanager
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,9 +41,12 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "http://localhost:8501",
+        "http://127.0.0.1:8501",
         "http://localhost:5173",
         "http://127.0.0.1:5173",
         "http://localhost:3000",
+        "*",
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -62,10 +66,10 @@ def health_check():
         "status": "ok",
         "corpus": stats,
         "llm": {
-            "primary_provider": "groq" if groq_ready else "ollama (groq key pending)",
+            "primary_provider": "groq" if groq_ready else "groq (key pending)",
             "groq_configured": groq_ready,
             "groq_model": GROQ_MODEL,
-            "ollama_fallback_model": OLLAMA_MODEL,
+            "ollama_fallback_model": "disabled",
         },
         "observability": {
             "langfuse_enabled": tracer.enabled,
@@ -124,11 +128,15 @@ def serve_pdf(doc_id: str):
 
 
 @app.get("/api/documents/{doc_id}/sections")
-def get_document_sections(doc_id: str, limit: int = Query(default=50, ge=1, le=200)):
+def get_document_sections(
+    doc_id: str,
+    q: Optional[str] = Query(default=None, description="Search sections by number, title, or keyword"),
+    limit: int = Query(default=50, ge=1, le=200),
+):
     doc = service.indexer.db.get_document_by_id(doc_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found.")
-    sections = service.indexer.db.get_parent_chunks_by_doc(doc_id, limit=limit)
+    sections = service.indexer.db.get_parent_chunks_by_doc(doc_id, limit=limit, query=q)
     return {"document": doc, "sections": sections}
 
 
@@ -156,6 +164,14 @@ def get_session(session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"session": session}
+
+
+@app.get("/api/sessions/{session_id}/memo")
+def export_session_memo(session_id: str):
+    memo_md = service.export_session_memo(session_id)
+    if memo_md is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"session_id": session_id, "memo_markdown": memo_md}
 
 
 @app.delete("/api/sessions/{session_id}")
@@ -212,6 +228,126 @@ def get_evaluation_report():
         "total_test_cases": len(suite),
         "test_cases": suite,
     }
+
+
+@app.post("/api/evaluation/run")
+def run_live_evaluation(payload: Dict[str, Any]):
+    sample_size = int(payload.get("sample_size", 5))
+    generate_answers = bool(payload.get("generate_answers", True))
+
+    suite = []
+    if os.path.exists(EVAL_SUITE_PATH):
+        with open(EVAL_SUITE_PATH, "r", encoding="utf-8") as f:
+            suite = json.load(f)
+
+    if not suite:
+        raise HTTPException(status_code=404, detail="Golden test suite not found.")
+
+    from evaluator import LegalRAGEvaluator
+    matcher = LegalRAGEvaluator(indexer=service.indexer)
+
+    subset = suite[:sample_size]
+    hits_3 = 0
+    hits_5 = 0
+    reciprocal_ranks = []
+    faithfulness_list = []
+    hallucination_count = 0
+    results_list = []
+    start_time = time.time()
+
+    for idx, item in enumerate(subset):
+        q = item["question"]
+        exp_act = item.get("expected_act")
+        exp_sec = item.get("expected_section")
+        cat = item.get("category", "General")
+        is_neg = "negative" in cat.lower()
+
+        # Step 1: Hybrid Retrieval + Cross-Encoder Reranking
+        raw_candidates = service.retriever.retrieve(q, top_k=5)
+        reranked_docs = service.reranker.rerank(q, raw_candidates, top_k=3, preserve_rank_order=True) if raw_candidates else []
+
+        # Step 2: Hit@3, Hit@5 & MRR Calculation via canonical statutory matcher
+        found_rank = None
+        for r_idx, doc in enumerate(reranked_docs, start=1):
+            if matcher.is_match(doc, exp_act, exp_sec):
+                found_rank = r_idx
+                break
+
+        found_in_top5 = found_rank is not None
+        if not found_in_top5:
+            for r_idx, doc in enumerate(raw_candidates[:5], start=1):
+                if matcher.is_match(doc, exp_act, exp_sec):
+                    found_in_top5 = True
+                    if found_rank is None and r_idx > 3:
+                        found_rank = r_idx
+                    break
+
+        if found_rank is not None and found_rank <= 3:
+            hits_3 += 1
+        if found_in_top5:
+            hits_5 += 1
+
+        rr = (1.0 / found_rank) if found_rank else 0.0
+        reciprocal_ranks.append(rr)
+
+        # Step 3: Optional LLM Generation & Grounding Audit
+        gen_answer = "N/A (Generation disabled)"
+        f_score = 1.0
+        is_halluc = False
+        f_reason = "Retrieval verified"
+
+        if generate_answers:
+            if not reranked_docs:
+                gen_answer = "I could not find relevant legal provisions."
+                f_score = 1.0 if is_neg else 0.2
+                is_halluc = not is_neg
+                f_reason = "Correct Denial" if is_neg else "Missing context"
+            else:
+                ctx_str = service.generator.format_context(reranked_docs)
+                messages = service.generator.build_prompt(ctx_str, q)
+                try:
+                    llm_res = service.generator.generate_answer(messages, max_tokens=150)
+                    gen_answer = llm_res.content
+                except Exception as e:
+                    gen_answer = f"Error generating answer: {e}"
+
+                audit = service.generator.verify_citations_against_context(gen_answer, reranked_docs)
+                f_score = 1.0 if audit["grounded"] else 0.5
+                is_halluc = not audit["grounded"]
+                f_reason = "Grounded in Law" if audit["grounded"] else f"Unverified citations: {audit.get('unverified_sections')}"
+
+            faithfulness_list.append(f_score)
+            if is_halluc:
+                hallucination_count += 1
+
+        results_list.append({
+            "id": item["id"],
+            "question": q,
+            "category": cat,
+            "expected_act": exp_act,
+            "expected_section": exp_sec,
+            "ground_truth": item.get("ground_truth"),
+            "found_rank": found_rank,
+            "generated_answer": gen_answer,
+            "faithfulness_score": f_score,
+            "is_hallucinated": is_halluc,
+            "reason": f_reason,
+            "reranked_docs": reranked_docs,
+        })
+
+    total = len(subset)
+    elapsed_sec = time.time() - start_time
+    metrics = {
+        "total_evaluated": total,
+        "hit_rate_at_3": round((hits_3 / total) * 100, 1) if total > 0 else 0.0,
+        "hit_rate_at_5": round((hits_5 / total) * 100, 1) if total > 0 else 0.0,
+        "mrr": round(sum(reciprocal_ranks) / total, 4) if total > 0 else 0.0,
+        "avg_faithfulness": round((sum(faithfulness_list) / len(faithfulness_list)) * 100, 1) if faithfulness_list else 100.0,
+        "grounded_ratio": round(((total - hallucination_count) / total) * 100, 1) if total > 0 else 100.0,
+        "elapsed_sec": round(elapsed_sec, 2),
+    }
+
+    return {"metrics": metrics, "results": results_list}
 
 
 # Serve built React static files when `frontend/dist` exists (production mode)

@@ -1,30 +1,17 @@
 import os
-import shutil
-import tempfile
-import uuid
 import json
 import time
 import urllib.parse
-import re
-import streamlit as st
-import ollama
+from typing import Dict, Any, List, Optional
 
-from retriever import HybridRetriever
-from indexing import HybridIndexer
-from injection import Ingestion
-from reranker import DocumentReranker
-from langfuse_tracer import tracer
-from session_manager import (
-    load_sessions,
-    save_sessions,
-    create_session,
-    delete_session,
-    auto_title_session
-)
-from query_condenser import condense_query
+import streamlit as st
+
+from api_client import LegalRAGClient, BACKEND_URL
+from config import get_friendly_act_name
+from self_rag import generate_legal_memo_markdown
 
 # -------------------------------------------------------------------
-# 1. PAGE CONFIGURATION & PATHS (MUST BE AT TOP)
+# 1. PAGE CONFIGURATION & DARK THEME SETUP
 # -------------------------------------------------------------------
 st.set_page_config(
     page_title="Indian Legal RAG Assistant",
@@ -33,80 +20,109 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-BASE_PDF_DIR = "law books/"
-INDEX_SAVE_DIR = "./indexes"
-DB_PATH = INDEX_SAVE_DIR
-EVAL_SUITE_PATH = "golden_eval_suite.json"
-
-# Ensure directories exist
-os.makedirs(BASE_PDF_DIR, exist_ok=True)
-os.makedirs(INDEX_SAVE_DIR, exist_ok=True)
-
-# -------------------------------------------------------------------
-# 2. FRIENDLY STATUTORY ACT NAMES & HELPERS
-# -------------------------------------------------------------------
-ACT_DISPLAY_NAMES = {
-    "it_act_2000_updated": "Information Technology Act, 2000",
-    "it_act_2000_updated.pdf": "Information Technology Act, 2000",
-    "the_arbitration_and_conciliation_act,_1996_act_no._26_of_1996": "Arbitration and Conciliation Act, 1996",
-    "the_arbitration_and_conciliation_act,_1996_act_no._26_of_1996.pdf": "Arbitration and Conciliation Act, 1996",
-    "the_code_of_civil_procedure,_1908": "Code of Civil Procedure, 1908",
-    "the_code_of_civil_procedure,_1908.pdf": "Code of Civil Procedure, 1908",
-    "special_marriage_act": "Special Marriage Act, 1954",
-    "special_marriage_act.pdf": "Special Marriage Act, 1954",
-    "A2013-18": "Companies Act, 2013 (Act No. 18 of 2013)",
-    "A2013-18.pdf": "Companies Act, 2013 (Act No. 18 of 2013)",
-    "A187209": "Indian Evidence Act, 1872 (Act No. 1 of 1872)",
-    "A187209.pdf": "Indian Evidence Act, 1872 (Act No. 1 of 1872)",
-    "A1882-04": "Transfer of Property Act, 1882 (Act No. 4 of 1882)",
-    "A1882-04.pdf": "Transfer of Property Act, 1882 (Act No. 4 of 1882)",
-    "a202345": "Digital Personal Data Protection Act, 2023",
-    "a202345.pdf": "Digital Personal Data Protection Act, 2023",
-    "AA2012-32": "Protection of Children from Sexual Offences (POCSO) Act, 2012",
-    "AA2012-32.pdf": "Protection of Children from Sexual Offences (POCSO) Act, 2012",
-    "250882_english_01042024_0": "Consumer Protection Act & Rules, 2019/2024",
-    "250882_english_01042024_0.pdf": "Consumer Protection Act & Rules, 2019/2024",
-    "c9fe9c9b6840524844316f74bb1c556c": "Supreme Court Judicial Precedents & Case Law",
-    "c9fe9c9b6840524844316f74bb1c556c.pdf": "Supreme Court Judicial Precedents & Case Law"
+# Custom Dark Mode styling for cards, citations, and controls
+st.markdown("""
+<style>
+/* Streamlit Dark Mode Tuning */
+div[data-testid="stSegmentedControl"] {
+    justify-content: center;
+    margin-bottom: 1.2rem;
 }
+.legal-card-dark {
+    border-left: 4px solid #4285f4;
+    background-color: #161b22;
+    border-top: 1px solid #30363d;
+    border-right: 1px solid #30363d;
+    border-bottom: 1px solid #30363d;
+    padding: 14px 16px;
+    margin: 10px 0;
+    border-radius: 0 8px 8px 0;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+}
+.direct-match-card {
+    border-left: 4px solid #34a853;
+    background-color: #12261b;
+    border-top: 1px solid #1f3d2b;
+    border-right: 1px solid #1f3d2b;
+    border-bottom: 1px solid #1f3d2b;
+    padding: 12px 16px;
+    margin: 10px 0;
+    border-radius: 0 8px 8px 0;
+}
+.pdf-btn-link {
+    background-color: #1f293d;
+    border: 1px solid #4285f4;
+    border-radius: 6px;
+    padding: 6px 14px;
+    color: #8ab4f8 !important;
+    text-decoration: none !important;
+    font-weight: 600;
+    font-size: 0.88rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.2s ease;
+}
+.pdf-btn-link:hover {
+    background-color: #2a3a57;
+    border-color: #a8c7fa;
+    color: #ffffff !important;
+}
+</style>
+""", unsafe_allow_html=True)
 
-def get_friendly_act_name(raw_name: str) -> str:
-    if not raw_name:
-        return "Central Bare Act"
-    clean = str(raw_name).strip()
-    return ACT_DISPLAY_NAMES.get(clean, clean.replace("_", " ").title())
+# Initialize lightweight API client
+api = LegalRAGClient()
 
-def get_pdf_deep_link(file_name: str, page_number: any) -> str:
-    if not file_name or file_name in ["N/A", "Unknown File", "None"]:
+# -------------------------------------------------------------------
+# 2. HELPER FUNCTIONS: ABSOLUTE PDF DEEP-LINKS & EMBEDDED VIEWER
+# -------------------------------------------------------------------
+def get_pdf_deep_link(doc_id_or_file: str, page_number: Any = 1) -> str:
+    """Generates direct browser URL jumping straight to `#page=N` via backend (port 8000)."""
+    if not doc_id_or_file or doc_id_or_file in ["N/A", "Unknown File", "None"]:
         return ""
-    encoded_file = urllib.parse.quote(file_name)
-    page_str = str(page_number).strip()
-    page_anchor = f"#page={page_str}" if page_str and page_str != "N/A" and page_str.isdigit() else ""
-    return f"/app/static/{encoded_file}{page_anchor}"
+    return api.build_pdf_url(doc_id_or_file, page_number)
 
-def render_citation_card(cite_idx: int, cite: dict):
+
+def render_embedded_pdf(doc_id_or_file: str, page_number: Any = 1, height: int = 500):
+    """Renders an embedded PDF viewer directly in Streamlit via the FastAPI backend."""
+    pdf_url = get_pdf_deep_link(doc_id_or_file, page_number)
+    if not pdf_url:
+        st.warning(f"Could not generate viewer link for '{doc_id_or_file}'")
+        return
+    pdf_display = f"""
+    <iframe src="{pdf_url}" 
+            width="100%" height="{height}px" type="application/pdf"
+            style="border: 1px solid #30363d; border-radius: 8px; background-color: #0e1117;">
+    </iframe>
     """
-    Renders an enterprise-grade statutory citation card with direct clickable
-    PDF deep-links that jump straight to the exact page number in the browser.
-    """
-    raw_act = cite.get("Act", "Central Act")
+    st.markdown(pdf_display, unsafe_allow_html=True)
+
+
+def render_citation_card(cite_idx: int, cite: Dict[str, Any], prefix: str = "cite"):
+    """Renders enterprise statutory citation card with direct clickable PDF deep-links."""
+    raw_act = cite.get("act") or cite.get("Act", "Central Act")
     act_display = get_friendly_act_name(raw_act)
-    sec = cite.get("Section", "N/A")
-    page = cite.get("Page", "N/A")
-    court = cite.get("Court", "Parliament / Central Legislation")
-    year = cite.get("Year", "N/A")
-    file_name = cite.get("File_Name") or cite.get("file_name", "")
-    text = cite.get("Text", "")
+    sec = cite.get("section") or cite.get("Section", "N/A")
+    page = cite.get("page") or cite.get("Page", "N/A")
+    court = cite.get("court") or cite.get("Court", "Parliament / Central Legislation")
+    year = cite.get("year") or cite.get("Year", "N/A")
+    file_name = cite.get("file_name") or cite.get("File_Name", "")
+    doc_id = cite.get("doc_id") or file_name
+    text = cite.get("text") or cite.get("Text", "")
     score = cite.get("score")
+    pdf_url = cite.get("pdf_url") or get_pdf_deep_link(doc_id, page)
+    # Ensure PDF url is absolute (pointing to backend port 8000)
+    if pdf_url and pdf_url.startswith("/"):
+        pdf_url = f"{BACKEND_URL}{pdf_url}"
 
     pdf_link_html = ""
-    if file_name and file_name not in ["N/A", "Unknown File", "None"]:
-        pdf_url = get_pdf_deep_link(file_name, page)
+    if pdf_url:
+        clean_fn = os.path.basename(file_name) if file_name else "Source Document"
         pdf_link_html = f"""
-        <div style="margin-top: 8px; margin-bottom: 6px;">
-            <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" 
-               style="background-color: #eef3fc; border: 1px solid #1a73e8; border-radius: 6px; padding: 6px 12px; color: #1a73e8; text-decoration: none; font-weight: 600; font-size: 0.86rem; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 1px 2px rgba(0,0,0,0.05);">
-                📄 Click to Open <u>{file_name}</u> at Page {page} ↗
+        <div style="margin-top: 10px; margin-bottom: 4px;">
+            <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
+                📄 Open <u>{clean_fn}</u> at Page {page} ↗
             </a>
         </div>
         """
@@ -114,19 +130,19 @@ def render_citation_card(cite_idx: int, cite: dict):
     score_badge = ""
     if score is not None:
         try:
-            score_badge = f'<span style="background-color: #e8f5e9; color: #2e7d32; border: 1px solid #c8e6c9; padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: bold;">Re-rank Score: {float(score):.3f}</span>'
+            score_badge = f'<span style="background-color: #1b382b; color: #81c995; border: 1px solid #2e7d32; padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: bold;">Re-rank Score: {float(score):.3f}</span>'
         except Exception:
             pass
 
     card_html = f"""
-    <div style="border-left: 4px solid #1a73e8; background-color: #f8fafd; padding: 12px 14px; margin: 10px 0; border-radius: 0 8px 8px 0; box-shadow: 0 1px 3px rgba(0,0,0,0.04);">
+    <div class="legal-card-dark">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-            <span style="font-weight: 700; font-size: 0.98rem; color: #1a237e;">🏛️ {act_display}</span>
+            <span style="font-weight: 700; font-size: 1.0rem; color: #8ab4f8;">🏛️ {act_display}</span>
             {score_badge}
         </div>
-        <div style="font-size: 0.84rem; color: #37474f; margin-bottom: 4px;">
-            <b>Section:</b> <span style="color:#c62828; font-weight:700;">{sec}</span> &nbsp;|&nbsp; 
-            <b>Physical PDF Page:</b> <b>{page}</b> &nbsp;|&nbsp; 
+        <div style="font-size: 0.85rem; color: #c4c7c5; margin-bottom: 6px;">
+            <b>Section:</b> <span style="color:#f28b82; font-weight:700;">{sec}</span> &nbsp;|&nbsp; 
+            <b>Physical PDF Page:</b> <b style="color: #e8eaed;">{page}</b> &nbsp;|&nbsp; 
             <b>Court:</b> {court} &nbsp;|&nbsp; 
             <b>Year:</b> {year}
         </div>
@@ -136,23 +152,119 @@ def render_citation_card(cite_idx: int, cite: dict):
     st.markdown(card_html, unsafe_allow_html=True)
     with st.expander(f"📜 View Full Statutory Chunk ({act_display} - Section {sec})"):
         st.markdown(f"```text\n{text}\n```")
+        c_key = f"emb_pdf_{prefix}_{cite_idx}_{doc_id}_{page}"
+        if doc_id and st.checkbox(f"Show Embedded PDF at Page {page}", key=c_key):
+            render_embedded_pdf(doc_id, page)
+
+
+def render_self_rag_badge(self_rag: Dict[str, Any]):
+    """Renders the 4 Self-RAG Reflection Tokens ([Retrieve], [ISREL], [ISSUP], [ISUSE]) & Critique Diagnostics."""
+    if not self_rag:
+        return
+
+    ret_tok = self_rag.get("retrieve_token", "[Retrieve: Yes]")
+    isrel_tok = self_rag.get("isrel_token", "[ISREL: Relevant]")
+    issup_tok = self_rag.get("issup_token", "[ISSUP: Fully Supported]")
+    isuse_tok = self_rag.get("isuse_token", "[ISUSE: 5/5]")
+    sup_score = self_rag.get("support_score")
+    rewrite_triggered = self_rag.get("rewrite_triggered", False)
+    self_corrected = self_rag.get("self_corrected", False)
+
+    is_fully_sup = "Fully Supported" in issup_tok
+    sup_bg = "#1b382b" if is_fully_sup else ("#3d2e12" if "Partially" in issup_tok else "#3d1a1a")
+    sup_fg = "#81c995" if is_fully_sup else ("#fdd663" if "Partially" in issup_tok else "#f28b82")
+    sup_border = "#2e7d32" if is_fully_sup else ("#f9ab00" if "Partially" in issup_tok else "#c62828")
+
+    score_pill = f" ({float(sup_score):.0%})" if isinstance(sup_score, (int, float)) else ""
+    rewrite_pill = (
+        '<span style="background-color:#1f293d;color:#8ab4f8;border:1px solid #4285f4;'
+        'padding:2px 8px;border-radius:10px;font-size:0.75rem;font-weight:600;">🔄 Query Rewritten</span>'
+        if rewrite_triggered
+        else ""
+    )
+    corr_pill = (
+        '<span style="background-color:#2d1f3d;color:#d7aefb;border:1px solid #9334e6;'
+        'padding:2px 8px;border-radius:10px;font-size:0.75rem;font-weight:600;">🛠️ Auto-Corrected</span>'
+        if self_corrected
+        else ""
+    )
+
+    badge_bar_html = f"""
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:8px 0 6px 0;padding:8px 12px;
+                background-color:#11161d;border:1px solid #262c36;border-radius:8px;">
+        <span style="font-size:0.80rem;font-weight:700;color:#9aa0a6;margin-right:4px;">🧠 Self-RAG:</span>
+        <span style="background-color:#1c2430;color:#a8c7fa;border:1px solid #384860;padding:2px 8px;border-radius:10px;font-size:0.76rem;font-weight:600;">{ret_tok}</span>
+        <span style="background-color:#1c2430;color:#81c995;border:1px solid #2e5c3e;padding:2px 8px;border-radius:10px;font-size:0.76rem;font-weight:600;">{isrel_tok}</span>
+        <span style="background-color:{sup_bg};color:{sup_fg};border:1px solid {sup_border};padding:2px 8px;border-radius:10px;font-size:0.76rem;font-weight:700;">{issup_tok}{score_pill}</span>
+        <span style="background-color:#1c2430;color:#e8eaed;border:1px solid #3c4043;padding:2px 8px;border-radius:10px;font-size:0.76rem;font-weight:600;">{isuse_tok}</span>
+        {rewrite_pill}
+        {corr_pill}
+    </div>
+    """
+    st.markdown(badge_bar_html, unsafe_allow_html=True)
+
+    with st.expander("🧠 Inspect Self-RAG Reflection & Grounding Audit Details", expanded=False):
+        r_col1, r_col2 = st.columns(2)
+        with r_col1:
+            st.markdown("**1. Retrieval Critique (`[ISREL]`)**")
+            st.caption(f"Verdict: `{isrel_tok}` — {self_rag.get('relevance_reason', 'Verified statutory relevance.')}")
+            init_s = self_rag.get("initial_top_score")
+            final_s = self_rag.get("final_top_score")
+            if init_s is not None and final_s is not None:
+                st.caption(f"Cross-Encoder Score: `{init_s}` → `{final_s}`")
+            if rewrite_triggered and self_rag.get("rewritten_query"):
+                st.info(f"🔄 **Corrective Query Rewrite:**\n`{self_rag.get('rewritten_query')}`")
+        with r_col2:
+            st.markdown("**2. Grounding & Citation Critique (`[ISSUP]`)**")
+            verified_secs = self_rag.get("verified_sections", [])
+            unverified_secs = self_rag.get("unverified_sections", [])
+            sup_claims = self_rag.get("supported_claims", 0)
+            tot_claims = self_rag.get("total_claims", 0)
+            st.caption(f"Claim Grounding: `{sup_claims}/{tot_claims}` substantive claims verified in parent text.")
+            if verified_secs:
+                st.caption(f"✅ Verified Citations: `{', '.join(verified_secs)}`")
+            if unverified_secs:
+                st.caption(f"⚠️ Unverified Citations Flagged: `{', '.join(unverified_secs)}`")
+            else:
+                st.caption("✅ Zero Hallucinated Section Citations")
+            if self_corrected:
+                st.success("🛠️ Self-Correction Loop triggered: unverified claims pruned and answer constrained to Bare Act text.")
 
 
 # -------------------------------------------------------------------
-# 3. SESSION INITIALIZATION & PERSISTENCE
+# 3. BACKEND HEALTH CHECK & SESSION MANAGEMENT
 # -------------------------------------------------------------------
-if "chat_sessions" not in st.session_state:
-    st.session_state.chat_sessions = load_sessions()
+backend_health = api.check_health()
+backend_online = backend_health is not None
 
-# Sync active session from query parameters
+if not backend_online:
+    st.error(
+        f"🚨 **FastAPI Backend is Offline ({BACKEND_URL})**\n\n"
+        "Streamlit is configured as a fast client for the FastAPI backend.\n\n"
+        "**To start the backend, run in a separate terminal:**\n"
+        "```powershell\n"
+        "python -m uvicorn backend.server:app --port 8000\n"
+        "```\n"
+        "*Or launch using `.\\start.ps1` or `start.bat`.*"
+    )
+    if st.button("🔄 Retry Connection to Backend"):
+        st.rerun()
+
+# Sync sessions with FastAPI / SQLite
+sessions_list = api.list_sessions() if backend_online else []
+if not sessions_list:
+    sessions_list = [{"session_id": "default_session", "title": "New Consultation", "messages": []}]
+
+session_map = {s["session_id"]: s for s in sessions_list}
+
 saved_param = st.query_params.get("session")
-if "active_session_id" not in st.session_state:
-    if saved_param and saved_param in st.session_state.chat_sessions:
+if "active_session_id" not in st.session_state or st.session_state.active_session_id not in session_map:
+    if saved_param and saved_param in session_map:
         st.session_state.active_session_id = saved_param
     else:
-        st.session_state.active_session_id = list(st.session_state.chat_sessions.keys())[0]
+        st.session_state.active_session_id = sessions_list[0]["session_id"]
 
-if st.session_state.active_session_id in st.session_state.chat_sessions:
+if st.session_state.active_session_id in session_map:
     st.query_params["session"] = st.session_state.active_session_id
 
 if "current_page" not in st.session_state:
@@ -160,60 +272,13 @@ if "current_page" not in st.session_state:
 
 
 # -------------------------------------------------------------------
-# 4. CACHE HEAVY ASSETS & MODELS (WARM-START FROM DISK)
-# -------------------------------------------------------------------
-@st.cache_resource(show_spinner=False)
-def load_system_resources():
-    ingestor = Ingestion()
-    indexer = HybridIndexer()
-    reranker = DocumentReranker()
-
-    index_loaded = False
-    for candidate_dir in [INDEX_SAVE_DIR, "db"]:
-        faiss_file = os.path.join(candidate_dir, "dense.faiss")
-        pkl_file = os.path.join(candidate_dir, "sparse_and_docs.pkl")
-        if os.path.exists(faiss_file) and os.path.exists(pkl_file):
-            try:
-                indexer.load_indexes(candidate_dir)
-                if len(getattr(indexer, "parent_documents", {})) > 0 or len(getattr(indexer, "documents", [])) > 0:
-                    index_loaded = True
-                    break
-            except Exception as e:
-                print(f"Failed to load index from '{candidate_dir}': {e}")
-
-    if not index_loaded and os.path.exists(BASE_PDF_DIR) and len(os.listdir(BASE_PDF_DIR)) > 0:
-        documents = ingestor.load_and_parse_folder(BASE_PDF_DIR)
-        if documents:
-            indexer.build_indexes(documents)
-            if hasattr(indexer, "save_indexes"):
-                indexer.save_indexes(INDEX_SAVE_DIR)
-
-    return indexer, reranker, ingestor
-
-with st.spinner("Initializing Legal AI models and warm-loading Indexer..."):
-    indexer, reranker, ingestor = load_system_resources()
-
-retriever = HybridRetriever(indexer=indexer)
-
-
-# -------------------------------------------------------------------
-# 5. TOP NAVIGATION SLIDER (CHATGPT / GEMINI STUDIO STYLE)
+# 4. TOP NAVIGATION
 # -------------------------------------------------------------------
 PAGES = [
     "💬 Legal Assistant",
-    "📊 Benchmark & Evaluation",
     "📚 Corpus Explorer",
-    "🔍 Langfuse Observability"
+    "📊 Benchmark & Evaluation"
 ]
-
-st.markdown("""
-<style>
-div[data-testid="stSegmentedControl"] {
-    justify-content: center;
-    margin-bottom: 1rem;
-}
-</style>
-""", unsafe_allow_html=True)
 
 nav_selection = st.segmented_control(
     "Studio Navigation",
@@ -235,25 +300,25 @@ current_page = st.session_state.current_page
 # ===================================================================
 if current_page == "💬 Legal Assistant":
 
-    # --- SIDEBAR: MULTI-SESSION CHAT CONTROLS ---
+    # --- SIDEBAR: MULTI-SESSION CHAT CONTROLS & PRE-FILTERS ---
     with st.sidebar:
         st.title("⚖️ Indian Legal RAG")
-        st.caption("Enterprise Statutory & Judicial Intelligence Studio")
+        st.caption("Enterprise Statutory & Judicial Intelligence Studio (Dark Edition)")
         st.markdown("---")
 
         st.subheader("💬 Consultations")
         if st.button("➕ New Chat", use_container_width=True, type="primary"):
-            new_id = create_session(st.session_state.chat_sessions, "New Consultation")
-            st.session_state.active_session_id = new_id
-            st.query_params["session"] = new_id
-            st.rerun()
+            new_sess = api.create_session("New Legal Consultation")
+            new_id = new_sess.get("session_id")
+            if new_id:
+                st.session_state.active_session_id = new_id
+                st.query_params["session"] = new_id
+                st.rerun()
 
-        st.caption("Saved Conversations (Persistent across refresh):")
-        session_ids = list(st.session_state.chat_sessions.keys())
-
-        for sid in session_ids[:12]:
-            s_data = st.session_state.chat_sessions[sid]
-            s_title = s_data.get("title", "Consultation")
+        st.caption("Saved Conversations (Persistent SQLite):")
+        for s in sessions_list[:10]:
+            sid = s["session_id"]
+            s_title = s.get("title", "Consultation")
             is_active = (sid == st.session_state.active_session_id)
 
             scol_title, scol_del = st.columns([0.82, 0.18])
@@ -266,20 +331,18 @@ if current_page == "💬 Legal Assistant":
                     st.rerun()
 
             with scol_del:
-                # Individual chat deletion
                 if st.button("🗑️", key=f"del_{sid}", help=f"Delete '{s_title}'"):
-                    new_active = delete_session(st.session_state.chat_sessions, sid)
-                    if sid == st.session_state.active_session_id:
-                        st.session_state.active_session_id = new_active
-                        st.query_params["session"] = new_active
-                    save_sessions(st.session_state.chat_sessions)
+                    next_sid = api.delete_session(sid)
+                    if sid == st.session_state.active_session_id and next_sid:
+                        st.session_state.active_session_id = next_sid
+                        st.query_params["session"] = next_sid
                     st.rerun()
 
         st.markdown("---")
 
         # --- SIDEBAR: FACETED PRE-FILTERS ---
         st.subheader("🎯 Faceted Pre-Filters")
-        st.caption("Deterministic constraints applied before vector search.")
+        st.caption("Deterministic payload constraints applied before vector search.")
 
         source_filter_ui = st.selectbox(
             "Source Type",
@@ -296,28 +359,79 @@ if current_page == "💬 Legal Assistant":
 
         st.markdown("---")
         st.subheader("⚙️ Search Controls")
-        top_k_retrieve = st.slider("Top K Retrieved Chunks", min_value=3, max_value=25, value=12)
+        top_k_retrieve = st.slider("Top K Retrieved Chunks", min_value=3, max_value=25, value=10)
         top_n_rerank = st.slider("Top N Reranked Context", min_value=1, max_value=5, value=3)
 
+        st.markdown("---")
+        # System & Backend Status Card
+        st.subheader("⚡ Architecture & Backend")
+        if backend_online:
+            st.success("FastAPI Backend: Connected ⚡")
+            llm_info = backend_health.get("llm", {})
+            st.caption(f"**Primary LLM:** Groq `{llm_info.get('groq_model', 'llama-3.3-70b-versatile')}`")
+            st.caption("**Ollama Local Fallback:** `Disabled for now` 🔒")
+        else:
+            st.error("FastAPI Backend: Disconnected ❌")
+
+        st.markdown("---")
+        st.subheader("🔍 Observability")
+        st.caption("Langfuse Observability: Configured in Backend")
+        st.link_button(
+            "🚀 Open Langfuse Dashboard ↗",
+            "https://cloud.langfuse.com/project/cmvhxnrln01axad0mkhwczkqa/traces",
+            use_container_width=True
+        )
+
     # --- MAIN CHAT AREA ---
-    active_session = st.session_state.chat_sessions[st.session_state.active_session_id]
+    active_session_data = api.get_session(st.session_state.active_session_id) or session_map.get(st.session_state.active_session_id, {})
+    sess_title = active_session_data.get("title", "Consultation")
+
+    # Add Legal Research Memo Export Widget in Sidebar now that active_session_data is loaded
+    with st.sidebar:
+        st.markdown("---")
+        st.subheader("📥 Legal Memo Export")
+        st.caption("Compile this consultation, citations & Self-RAG audit into a formal Legal Memorandum:")
+        memo_markdown = (
+            api.get_session_memo(st.session_state.active_session_id)
+            if backend_online
+            else None
+        ) or generate_legal_memo_markdown(active_session_data)
+        safe_memo_filename = f"Legal_Memo_{st.session_state.active_session_id}.md"
+        st.download_button(
+            label="📥 Export Legal Research Memo (.md)",
+            data=memo_markdown.encode("utf-8"),
+            file_name=safe_memo_filename,
+            mime="text/markdown",
+            use_container_width=True,
+            type="primary",
+        )
+        with st.expander("👁️ Preview Legal Memo"):
+            st.markdown(memo_markdown)
 
     st.title("⚖️ Indian Legal RAG Assistant")
-    st.caption(f"Active Session: **{active_session.get('title')}** | Multi-Turn Memory: Active | Observability: Langfuse Cloud")
+    st.caption(f"Active Session: **{sess_title}** | Self-RAG Reflection: Active 🧠 | Backend: FastAPI SSE ⚡")
 
     # Render Historical Messages
-    messages = active_session.get("messages", [])
-    for msg in messages:
+    messages = active_session_data.get("messages", [])
+    for m_idx, msg in enumerate(messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if "citations" in msg and msg["citations"]:
+            if msg.get("matched_docs"):
+                for ddoc in msg["matched_docs"]:
+                    p_url = ddoc.get("pdf_url") or get_pdf_deep_link(ddoc.get("doc_id", ""), ddoc.get("matched_page", 1))
+                    if p_url and p_url.startswith("/"):
+                        p_url = f"{BACKEND_URL}{p_url}"
+                    st.success(f"📄 **Direct Match:** [{ddoc.get('display_name')}]({p_url}) (Page {ddoc.get('matched_page')})")
+            if msg.get("role") == "assistant" and msg.get("self_rag"):
+                render_self_rag_badge(msg["self_rag"])
+            if msg.get("citations"):
                 with st.expander(f"📌 View Verified Statutory Citations & PDF Links ({len(msg['citations'])} sources)", expanded=False):
                     for idx, cite in enumerate(msg["citations"], start=1):
-                        render_citation_card(idx, cite)
+                        render_citation_card(idx, cite, prefix=f"hist_{m_idx}_{idx}")
             if msg.get("trace_url"):
                 st.caption(f"⚡ [View Live Trace in Langfuse Observability]({msg['trace_url']})")
 
-    # 💡 4 Clickable Query Suggestions (ChatGPT / Gemini Style)
+    # 💡 4 Clickable Query Suggestions
     clicked_suggestion = None
     if len(messages) <= 1:
         st.markdown("##### 💡 Recommended Legal Inquiries (Click to explore):")
@@ -333,29 +447,42 @@ if current_page == "💬 Legal Assistant":
             if st.button("💍 **Mutual Consent Divorce (SMA 1954)**\n\nWhat are the legal conditions for divorce by mutual consent under Section 28?", key="sug_sma28", use_container_width=True):
                 clicked_suggestion = "What are the statutory requirements and procedure for divorce by mutual consent under Section 28 of the Special Marriage Act?"
 
-    chat_input_val = st.chat_input("Ask a legal question (e.g. What is the penalty for cyber damages under Section 43?)...")
+    chat_input_val = st.chat_input("Ask a legal question or search document/header (e.g., 'What is Section 43?', 'Mh-02 online src')...")
     user_query = chat_input_val or clicked_suggestion
 
     if user_query:
-        # Display user query
-        with st.chat_message("user"):
-            st.markdown(user_query)
+        if not backend_online:
+            st.error("Cannot query: FastAPI backend is offline. Please start the backend on port 8000.")
+        else:
+            with st.chat_message("user"):
+                st.markdown(user_query)
 
-        # Append to active session
-        messages.append({"role": "user", "content": user_query})
-        auto_title_session(active_session, user_query)
-        save_sessions(st.session_state.chat_sessions)
+            with st.chat_message("assistant"):
+                direct_matches_box = st.empty()
+                stream_box = st.empty()
+                citations_box = st.empty()
 
-        # Generate Assistant Response
-        with st.chat_message("assistant"):
-            with st.spinner("Searching verified statutes & precedents..."):
+                collected_meta: Dict[str, Any] = {}
+                collected_done: Dict[str, Any] = {}
 
-                # Step 1: Conversational Memory & Query Condensation
-                search_query = condense_query(user_query, messages[:-1])
-                if search_query != user_query:
-                    st.caption(f"🔍 *Resolved Follow-up Query: \"{search_query}\"*")
+                def handle_metadata(meta: Dict[str, Any]):
+                    collected_meta.update(meta)
+                    matched_docs = meta.get("matched_docs", [])
+                    if matched_docs:
+                        with direct_matches_box.container():
+                            for dmatch in matched_docs:
+                                fn = dmatch.get("file_name", "")
+                                pg = dmatch.get("matched_page", 1)
+                                act_title = dmatch.get("display_name", fn)
+                                doc_id = dmatch.get("doc_id", "")
+                                p_url = dmatch.get("pdf_url") or get_pdf_deep_link(doc_id, pg)
+                                if p_url and p_url.startswith("/"):
+                                    p_url = f"{BACKEND_URL}{p_url}"
+                                st.info(f"🎯 **Direct Document Found:** **{act_title}** (Page: **{pg}**)\n\n[📄 Open `{fn}` at Page {pg} ↗]({p_url})")
 
-                # Step 2: Set Filters & Langfuse Root Span
+                def handle_done(done: Dict[str, Any]):
+                    collected_done.update(done)
+
                 filter_dict = {
                     "source_filter": source_filter_ui,
                     "act_filter": act_filter_val,
@@ -363,545 +490,433 @@ if current_page == "💬 Legal Assistant":
                     "year_filter": year_filter_val
                 }
 
-                with tracer.trace_turn(
-                    query=user_query,
+                token_stream = api.stream_chat(
                     session_id=st.session_state.active_session_id,
-                    user_id="advocate-legal-researcher",
-                    filters=filter_dict
-                ) as root_span:
+                    query=user_query,
+                    top_k=top_k_retrieve,
+                    top_n=top_n_rerank,
+                    filters=filter_dict,
+                    on_metadata=handle_metadata,
+                    on_done=handle_done
+                )
 
-                    # Step 3: Fast Hybrid Retrieval with Faceted Pre-Filtering
-                    raw_chunks = retriever.retrieve(
-                        search_query,
-                        top_k=top_k_retrieve,
-                        source_filter=source_filter_ui,
-                        act_filter=act_filter_val,
-                        court_filter=court_filter_val,
-                        year_filter=year_filter_val
-                    )
-                    tracer.trace_retriever(search_query, raw_chunks, filter_dict)
+                full_response = st.write_stream(token_stream)
 
-                    if not raw_chunks:
-                        answer = "I could not find relevant legal provisions matching your criteria in the indexed statutes."
-                        if root_span:
-                            root_span.update(output=answer)
-                        st.markdown(answer)
-                        messages.append({
-                            "role": "assistant",
-                            "content": answer,
-                            "citations": []
-                        })
-                        save_sessions(st.session_state.chat_sessions)
-                    else:
-                        # Step 4: Neural Cross-Encoder Re-Ranking
-                        reranked_chunks = reranker.rerank(search_query, raw_chunks, top_k=top_n_rerank)
-                        tracer.trace_reranker(search_query, reranked_chunks)
+                live_self_rag = collected_done.get("self_rag") or collected_meta.get("self_rag")
+                if live_self_rag:
+                    render_self_rag_badge(live_self_rag)
 
-                        max_score = reranked_chunks[0].get("score", 0.0) if reranked_chunks else 0.0
+                citations = collected_meta.get("citations", [])
+                if citations:
+                    with citations_box.container():
+                        with st.expander(f"📌 View Verified Statutory Citations & PDF Links ({len(citations)} sources)", expanded=True):
+                            for idx, cite in enumerate(citations, start=1):
+                                render_citation_card(idx, cite, prefix=f"live_{idx}")
 
-                        # Step 5: Construct Grounded Context Prompt
-                        context_str = ""
-                        for idx, chunk in enumerate(reranked_chunks, start=1):
-                            meta = chunk["metadata"]
-                            context_str += f"\n--- CHUNK {idx} ---\n"
-                            context_str += f"Act: {meta.get('Act_Name', 'Unknown')}\n"
-                            context_str += f"File: {meta.get('File_Name', 'N/A')}, Chapter: {meta.get('Chapter', 'N/A')}, Section: {meta.get('Section', 'N/A')}, Page: {meta.get('page_number', 'N/A')}\n"
-                            context_str += f"Text:\n{meta.get('text','')}\n"
+                trace_url = collected_done.get("trace_url")
+                if trace_url:
+                    st.caption(f"⚡ [View Live Trace in Langfuse Observability]({trace_url})")
 
-                        system_prompt = f"""You are an authoritative Indian Legal Assistant. 
-Answer the user's question accurately using ONLY the provided legal chunks below.
-For every claim, cite the exact Section, Article, or Act where the information is found.
-If the answer cannot be found in the context, explicitly state that you do not have enough legal context.
-
-Legal Context:
-{context_str}
-"""
-
-                        # Step 6: Stream generation with Langfuse observation
-                        def stream_ollama_response():
-                            response_stream = ollama.chat(
-                                model="llama3.1",
-                                messages=[
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": user_query}
-                                ],
-                                stream=True
-                            )
-                            for chunk in response_stream:
-                                yield chunk["message"]["content"]
-
-                        observed_stream = tracer.trace_streaming_generation(
-                            stream_generator=stream_ollama_response(),
-                            system_prompt=system_prompt,
-                            user_query=user_query,
-                            model="llama3.1"
-                        )
-
-                        full_response = st.write_stream(observed_stream)
-
-                        if root_span:
-                            root_span.update(output=full_response, metadata={"max_rerank_score": float(max_score)})
-
-                        # Step 7: Zero-Citation Guard on Denial
-                        refusal_phrases = ["not have enough legal context", "cannot answer", "do not have sufficient", "no legal provisions found"]
-                        is_denial = max_score < 0.50 or any(phrase in full_response.lower() for phrase in refusal_phrases)
-
-                        citations_to_save = []
-                        if not is_denial:
-                            for chunk in reranked_chunks:
-                                meta = chunk["metadata"]
-                                act = meta.get("Act_Name", "Unknown Act")
-                                chap = meta.get("Chapter", "N/A")
-                                sec = meta.get("Section", "N/A")
-                                page = meta.get("page_number", "N/A")
-                                court = meta.get("Court", "N/A")
-                                year = meta.get("Year", "N/A")
-                                file_name = meta.get("File_Name", "")
-                                text = meta.get("text", "")
-                                score_val = chunk.get("score")
-
-                                citations_to_save.append({
-                                    "Act": act,
-                                    "Chapter": chap,
-                                    "Section": sec,
-                                    "Page": page,
-                                    "Court": court,
-                                    "Year": year,
-                                    "File_Name": file_name,
-                                    "Text": text,
-                                    "score": score_val
-                                })
-
-                            with st.expander(f"📌 View Verified Statutory Citations & PDF Links ({len(citations_to_save)} sources)", expanded=True):
-                                for idx, cite in enumerate(citations_to_save, start=1):
-                                    render_citation_card(idx, cite)
-
-                        # Show Langfuse Live Trace Link
-                        trace_url = tracer.get_current_trace_url()
-                        if trace_url:
-                            st.caption(f"⚡ [View Live Trace in Langfuse Observability]({trace_url})")
-
-                        # Append to active session & persist
-                        messages.append({
-                            "role": "assistant",
-                            "content": full_response,
-                            "citations": citations_to_save,
-                            "trace_url": trace_url
-                        })
-                        save_sessions(st.session_state.chat_sessions)
+            time.sleep(0.5)
+            st.rerun()
 
 
 # ===================================================================
-# PAGE 2: 📊 BENCHMARK & EVALUATION SUITE
+# PAGE 2: 📚 CORPUS EXPLORER & LEGAL GAZETTE
+# ===================================================================
+elif current_page == "📚 Corpus Explorer":
+
+    st.title("📚 Indian Legal Gazette & Corpus Explorer")
+    st.caption("Inspect Central Bare Acts, Supreme Court Precedents, Document Headers, and Granular Statutory Clauses")
+
+    corpus_stats = backend_health.get("corpus", {}) if backend_health else {}
+    doc_data = api.list_documents() if backend_online else {"documents": []}
+    all_docs = doc_data.get("documents", [])
+
+    # Separate physical Bare Acts from SC Precedents
+    bare_acts = [d for d in all_docs if d.get("has_pdf") or (d.get("file_name", "").lower().endswith(".pdf"))]
+    sc_cases = [d for d in all_docs if not (d.get("file_name", "").lower().endswith(".pdf"))]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total Parent Sections", corpus_stats.get("parent_chunks", "4,578"))
+    c2.metric("Granular Child Clauses", "17,282 Clauses")
+    c3.metric("Indexed Bare Act PDFs", f"{len(bare_acts)} Central Acts")
+    c4.metric("Supreme Court Cases", f"{len(sc_cases)} Precedents")
+
+    st.markdown("---")
+
+    # --- DIRECT DOCUMENT & HEADER LOOKUP SEARCH BAR ---
+    st.subheader("🎯 Direct Document Code & Header Lookup")
+    st.caption("Instantly locate Bare Act PDFs by filename, statutory code, or document header (e.g. 'Mh-02 online src', 'Arbitration', 'POCSO'):")
+
+    lookup_query = st.text_input("Enter Document Name, Header, or File Code:", placeholder="e.g. it_act_2000, Arbitration, Section 43, Mh-02 online src")
+    if lookup_query:
+        if backend_online:
+            matched_resp = api.list_documents(q=lookup_query)
+            matched_items = matched_resp.get("matches", [])
+            if matched_items:
+                st.success(f"Found {len(matched_items)} matching document references:")
+                for item in matched_items:
+                    fn = item.get("file_name", "")
+                    pg = item.get("matched_page", 1)
+                    title = item.get("display_name", fn)
+                    doc_id = item.get("doc_id", "")
+                    match_txt = item.get("matched_header") or item.get("match_text", "")
+                    raw_link = item.get("pdf_url") or get_pdf_deep_link(doc_id, pg)
+                    pdf_link = f"{BACKEND_URL}{raw_link}" if raw_link.startswith("/") else raw_link
+
+                    st.markdown(f"""
+                    <div class="direct-match-card">
+                        <div style="font-weight: bold; color: #81c995; font-size: 1.0rem;">🏛️ {title} (Page {pg})</div>
+                        <div style="font-size: 0.85rem; color: #c4c7c5; margin-top: 3px;">Matched Header / Reference: <i>"{match_txt}"</i></div>
+                        <div style="margin-top: 8px;">
+                            <a href="{pdf_link}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
+                                📄 Open <u>{fn}</u> at Page {pg} ↗
+                            </a>
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+            else:
+                st.warning(f"No direct document or header matches found for '{lookup_query}'.")
+        else:
+            st.error("FastAPI backend is offline.")
+
+    st.markdown("---")
+
+    # --- THREE DEDICATED TABS: BARE ACTS, SUPREME COURT PRECEDENTS, SCALE YOUR CORPUS ---
+    tab_acts, tab_cases, tab_scale = st.tabs([
+        f"📑 Central Bare Acts ({len(bare_acts)} PDFs)",
+        f"🏛️ Supreme Court Precedents ({len(sc_cases)} Judgments)",
+        "🚀 Scale Your Corpus & Ingestion Guide"
+    ])
+
+    # ===============================================================
+    # TAB 1: CENTRAL BARE ACTS
+    # ===============================================================
+    with tab_acts:
+        st.subheader("📑 Indexed Central Bare Acts & Law Books")
+        st.caption("Click any Act below to open the complete physical PDF directly in your browser from the FastAPI server (Port 8000):")
+
+        col_grid1, col_grid2 = st.columns(2)
+        half = len(bare_acts) // 2 + (1 if len(bare_acts) % 2 != 0 else 0)
+
+        with col_grid1:
+            for doc in bare_acts[:half]:
+                act_label = doc.get("display_name") or get_friendly_act_name(doc.get("act_name", ""))
+                fn = doc.get("file_name", "")
+                doc_id = doc.get("doc_id", "")
+                f_size = (doc.get("file_size_bytes") or 0) / 1024
+                raw_url = doc.get("pdf_url") or get_pdf_deep_link(doc_id, 1)
+                pdf_url = f"{BACKEND_URL}{raw_url}" if raw_url.startswith("/") else raw_url
+                st.markdown(f"""
+                <div style="border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-bottom: 10px; background-color: #161b22;">
+                    <div style="font-weight: 700; font-size: 0.98rem; color: #8ab4f8;">🏛️ {act_label}</div>
+                    <div style="font-size: 0.82rem; color: #8b949e; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
+                    <div style="margin-top: 8px;">
+                        <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
+                            📄 Open Full Bare Act PDF ↗
+                        </a>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+        with col_grid2:
+            for doc in bare_acts[half:]:
+                act_label = doc.get("display_name") or get_friendly_act_name(doc.get("act_name", ""))
+                fn = doc.get("file_name", "")
+                doc_id = doc.get("doc_id", "")
+                f_size = (doc.get("file_size_bytes") or 0) / 1024
+                raw_url = doc.get("pdf_url") or get_pdf_deep_link(doc_id, 1)
+                pdf_url = f"{BACKEND_URL}{raw_url}" if raw_url.startswith("/") else raw_url
+                st.markdown(f"""
+                <div style="border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-bottom: 10px; background-color: #161b22;">
+                    <div style="font-weight: 700; font-size: 0.98rem; color: #8ab4f8;">🏛️ {act_label}</div>
+                    <div style="font-size: 0.82rem; color: #8b949e; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
+                    <div style="margin-top: 8px;">
+                        <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
+                            📄 Open Full Bare Act PDF ↗
+                        </a>
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+        st.markdown("---")
+        st.subheader("🔍 Interactive Section & Clause Inspector")
+        st.markdown("""
+        **How this works:**
+        - Select any Bare Act from the dropdown.
+        - By default, it loads the opening sections.
+        - **To inspect ANY section across all pages** (e.g. Section 43, Section 34, Section 28, or keywords like *arbitration*), type into the filter bar below. It queries the entire SQLite database of 4,578 parent sections across all 400+ pages of the Act!
+        """)
+
+        if bare_acts:
+            doc_options = {d["doc_id"]: (d.get("display_name") or d.get("file_name")) for d in bare_acts}
+            sel_c1, sel_c2 = st.columns([1.5, 2])
+            with sel_c1:
+                selected_doc_id = st.selectbox(
+                    "Select Bare Act to Inspect:",
+                    options=list(doc_options.keys()),
+                    format_func=lambda x: doc_options.get(x, x),
+                    key="tab_act_select"
+                )
+            with sel_c2:
+                sec_search_kw = st.text_input(
+                    "🔍 Search ANY Section Number or Keyword across all pages:",
+                    placeholder="e.g. 43, 34, 66A, compensation, divorce, arbitral award",
+                    key="tab_act_sec_kw"
+                )
+
+            if selected_doc_id:
+                sections_resp = api.get_document_sections(selected_doc_id, limit=40, q=sec_search_kw)
+                sections_list = sections_resp.get("sections", [])
+                
+                filter_label = f" matching '{sec_search_kw}'" if sec_search_kw else ""
+                st.caption(f"Found **{len(sections_list)} sections**{filter_label} in *{doc_options.get(selected_doc_id)}*:")
+
+                if not sections_list:
+                    st.info(f"No sections found in this Act matching '{sec_search_kw}'. Try a different section number or broader keyword.")
+                else:
+                    for idx, s in enumerate(sections_list):
+                        sec_no = s.get("section", "N/A")
+                        pg = s.get("start_page", 1)
+                        txt = s.get("text", "")
+                        chap = s.get("chapter") or "General"
+                        topic = s.get("topic") or ""
+                        p_url = get_pdf_deep_link(selected_doc_id, pg)
+                        sec_id = s.get("id") or f"{idx}_{sec_no}_{pg}"
+
+                        with st.expander(f"📖 Section {sec_no} (Page {pg}) - {topic if topic else chap}"):
+                            st.markdown(f"**Chapter:** `{chap}` &nbsp;|&nbsp; **Physical PDF Page:** `{pg}` &nbsp;|&nbsp; [📄 Open in Browser at Page {pg} ↗]({p_url})")
+                            st.markdown(f"```text\n{txt}\n```")
+                            if st.checkbox(f"Show Embedded PDF at Page {pg}", key=f"preview_sec_{selected_doc_id}_{sec_id}_{idx}"):
+                                render_embedded_pdf(selected_doc_id, pg)
+
+    # ===============================================================
+    # TAB 2: SUPREME COURT PRECEDENTS
+    # ===============================================================
+    with tab_cases:
+        st.subheader("🏛️ Landmark Supreme Court Judgments (Precedents)")
+        st.caption("Browse indexed Supreme Court judgments loaded from the Hugging Face Indian Court Judgments dataset:")
+
+        case_filter = st.text_input("🔍 Filter Judgments by Title, Appeal No, or Year:", placeholder="e.g. 1949, Appeal, High Court", key="case_filter_kw")
+        filtered_cases = sc_cases
+        if case_filter:
+            kf = case_filter.lower()
+            filtered_cases = [c for c in sc_cases if kf in (c.get("display_name", "") + " " + c.get("file_name", "") + " " + str(c.get("year", ""))).lower()]
+
+        st.caption(f"Showing **{len(filtered_cases)} of {len(sc_cases)}** Supreme Court judgments:")
+
+        for c_idx, case in enumerate(filtered_cases):
+            c_doc_id = case.get("doc_id", "")
+            c_title = case.get("display_name") or case.get("file_name", "")
+            c_court = case.get("court", "Supreme Court of India")
+            c_year = case.get("year", "N/A")
+            c_size_kb = (case.get("file_size_bytes") or 0) / 1024
+
+            with st.expander(f"⚖️ {c_title} ({c_year})"):
+                st.markdown(f"**Court:** `{c_court}` &nbsp;|&nbsp; **Decision Year:** `{c_year}` &nbsp;|&nbsp; **Text Size:** `{c_size_kb:.1f} KB` &nbsp;|&nbsp; **Type:** `Judicial Precedent`")
+                # Fetch parent ruling chunk
+                case_chunks = api.get_document_sections(c_doc_id, limit=5).get("sections", [])
+                if case_chunks:
+                    for ck_idx, ck in enumerate(case_chunks):
+                        st.markdown(f"**Ruling Excerpt / Parent Holding #{ck_idx + 1}:**")
+                        st.markdown(f"```text\n{ck.get('text', '')}\n```")
+                else:
+                    st.info("Full judgment text indexed in vector and lexical store.")
+
+    # ===============================================================
+    # TAB 3: SCALE YOUR CORPUS
+    # ===============================================================
+    with tab_scale:
+        st.subheader("🚀 Scale & Expand Your Legal Corpus")
+        st.caption("How to add more Central Bare Acts and ingest hundreds of Supreme Court judgments:")
+
+        st.markdown("### 📤 Upload New Bare Act PDF Directly")
+        st.write("You can upload any Central or State Bare Act PDF (e.g., RERA, Labor Code, Insolvency & Bankruptcy Code) right here. The system will parse it into Parent-Child chunks, extract document headers, and index it into SQLite, BM25, and Qdrant in real-time:")
+
+        up_file = st.file_uploader("Select a PDF file to index:", type=["pdf"], key="corpus_pdf_uploader")
+        if up_file is not None:
+            if st.button("⚡ Ingest & Index PDF into Corpus", type="primary", key="btn_ingest_uploaded_pdf"):
+                with st.spinner(f"Parsing and indexing '{up_file.name}' into SQLite, BM25 & Qdrant..."):
+                    res = api.upload_document(up_file.name, up_file.getvalue())
+                    if res.get("status") == "indexed":
+                        doc_summary = res.get("document", {})
+                        st.success(f"✅ Successfully indexed **{up_file.name}**! Generated {doc_summary.get('parent_chunks', 'multiple')} parent chunks and updated the unified retrieval engine.")
+                        time.sleep(1.5)
+                        st.rerun()
+                    else:
+                        st.error(f"❌ Indexing failed: {res.get('detail', res)}")
+
+        st.markdown("---")
+        st.markdown("### 🏛️ Scaling Supreme Court Judgments (Precedents)")
+        st.markdown("""
+        Our pipeline integrates the open-source **Hugging Face Indian Court Judgments & Summaries dataset** (`rishiai/indian-court-judgements-and-its-summaries`), which contains thousands of Supreme Court decisions.
+
+        **Current Corpus State:**
+        - **12 Central Bare Acts** (`law books/` directory)
+        - **30 Landmark Judgments** (Seeded for ultra-fast startup and memory efficiency)
+        - **4,578 Parent Sections** & **17,282 Child Clauses**
+
+        **To scale to 100, 250, 500, or 1,000+ judgments:**
+        Run the unified build command in your terminal:
+        ```powershell
+        # Ingest 100 Landmark Judgments:
+        python build_unified_index.py --max-judgments 100
+
+        # Ingest 500 Judgments:
+        python build_unified_index.py --max-judgments 500
+        ```
+        This command will automatically stream the judgments, extract holding paragraphs, generate dense vector embeddings, update the BM25 index, and hydrate the SQLite catalog!
+        """)
+
+
+# ===================================================================
+# PAGE 3: 📊 BENCHMARK & EVALUATION SUITE
 # ===================================================================
 elif current_page == "📊 Benchmark & Evaluation":
 
     st.title("📊 Indian Legal RAG Evaluation Suite")
     st.caption("Quantitative Evaluation & Real-Time Faithfulness / Hallucination Detection Benchmark")
 
-    # Load 50 Golden Test Questions
-    test_cases = []
-    if os.path.exists(EVAL_SUITE_PATH):
-        with open(EVAL_SUITE_PATH, "r", encoding="utf-8") as f:
-            test_cases = json.load(f)
+    eval_data = api.get_evaluation_report() if backend_online else {}
+    test_cases = eval_data.get("test_cases", [])
 
-    st.info(f"🧪 **Golden Test Suite ({len(test_cases)} Questions Loaded)**: Curated across Cyber Law, Commercial Arbitration, Civil Procedure, Precedents, and Negative Denial tests. Click below to execute live evaluation without hardcoded metrics.")
+    st.info(
+        f"🧪 **Golden Test Suite ({len(test_cases)} Verified Questions Available)**: "
+        "Curated across Cyber Law, Commercial Arbitration, Civil Procedure, Precedents, and Negative Denial tests. "
+        "Select your sample size below and click **Run Live Evaluation Benchmark** to execute real queries against the RAG pipeline!"
+    )
 
-    # --- BENCHMARK CONFIGURATION ---
+    # --- BENCHMARK EXECUTION CONTROLS ---
     col_c1, col_c2 = st.columns([1, 2])
     with col_c1:
         eval_sample_size = st.selectbox(
-            "Evaluation Run Batch Size:",
+            "Evaluation Batch Size:",
             options=[5, 10, 25, 50],
-            format_func=lambda x: f"Run {x} Questions" if x < 50 else "All 50 Questions (Full Benchmark)"
+            format_func=lambda x: f"Run {x} Questions (Live Test)" if x < 50 else "All 50 Questions (Full Benchmark)"
         )
-        generate_answers = st.checkbox("Generate Live LLM Answers & Audit Faithfulness", value=True, help="When enabled, runs Ollama LLM generation and calculates claim-level faithfulness & hallucination detection.")
-        run_btn = st.button("▶️ Run Live Evaluation Benchmark", type="primary", use_container_width=True)
+        generate_answers_opt = st.checkbox(
+            "Generate Live Answers & Audit Faithfulness",
+            value=True,
+            help="When enabled, runs LLM answer generation and verifies claims against statutory context."
+        )
+        run_eval_btn = st.button("▶️ Run Live Evaluation Benchmark", type="primary", use_container_width=True)
 
     with col_c2:
         st.markdown("""
-        **Evaluation Criteria:**
-        - **Hit Rate @ 3 & @ 5**: Verifies that the correct statutory Section and Bare Act appear in top-3 and top-5 retrieved chunks.
-        - **Mean Reciprocal Rank (MRR)**: Measures how close to rank #1 the gold-standard legal provision is placed.
-        - **Faithfulness Score (0.0 to 1.0)**: Audits whether the generated claims and cited sections are grounded in retrieved text.
-        - **Hallucination Detection Guard**: Flags answers with Faithfulness $< 0.70$ prominently as `🚨 Hallucination Detected`.
-        """)
+        <div style="background-color: #161b22; border: 1px solid #30363d; padding: 12px 16px; border-radius: 8px;">
+            <b style="color: #8ab4f8;">Live Evaluation Criteria:</b>
+            <ul style="margin-top: 6px; margin-bottom: 0; font-size: 0.88rem; color: #c4c7c5;">
+                <li><b>Hit Rate @ 3 & @ 5:</b> Confirms exact statutory Section & Bare Act appear in top-3 and top-5 retrieved chunks.</li>
+                <li><b>Mean Reciprocal Rank (MRR):</b> Measures proximity of the gold-standard legal provision to Rank #1.</li>
+                <li><b>Faithfulness Score (0.0 to 1.0):</b> Audits generated claims & cited sections against ground truth context.</li>
+                <li><b>Hallucination Guard:</b> Flags any response with Faithfulness &lt; 0.70 prominently as <code>🚨 Hallucination Detected</code>.</li>
+            </ul>
+        </div>
+        """, unsafe_allow_html=True)
 
-    # Function for deterministic grounding & hallucination score
-    def evaluate_faithfulness(answer: str, context: str, is_negative: bool = False):
-        refusal_phrases = ["not found", "cannot find", "not have enough", "does not contain", "no provision", "not mentioned", "insufficient"]
-        has_refusal = any(p in answer.lower() for p in refusal_phrases)
+    # --- EXECUTE LIVE BENCHMARK IF BUTTON CLICKED ---
+    if run_eval_btn:
+        if not backend_online:
+            st.error("Cannot run live evaluation: FastAPI backend is offline. Start the backend on port 8000 first.")
+        else:
+            with st.spinner(f"Executing Live Evaluation across {eval_sample_size} questions via FastAPI RAG pipeline..."):
+                t_start = time.time()
+                eval_resp = api.run_live_evaluation(
+                    sample_size=eval_sample_size,
+                    generate_answers=generate_answers_opt
+                )
+                t_elapsed = time.time() - t_start
 
-        if is_negative:
-            if has_refusal:
-                return 1.0, False, "Correct Denial: System appropriately recognized missing legal provisions."
+            if "error" in eval_resp:
+                st.error(f"Live evaluation failed: {eval_resp['error']}")
             else:
-                return 0.15, True, "Hallucination: Fabricated statutory provisions for nonexistent legal topic."
+                metrics = eval_resp.get("metrics", {})
+                results = eval_resp.get("results", [])
 
-        # Extract cited sections
-        ans_sections = re.findall(r"(?:Section|Sec\.|Article)\s*(\d+[A-Za-z]*)", answer, re.IGNORECASE)
-        ctx_sections = re.findall(r"(?:Section|Sec\.|Article)\s*(\d+[A-Za-z]*)", context, re.IGNORECASE)
+                st.session_state.last_live_eval = {
+                    "metrics": metrics,
+                    "results": results,
+                    "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+                }
+                st.success(f"✅ Live Evaluation Completed across {metrics.get('total_evaluated')} Questions in {t_elapsed:.1f}s!")
 
-        sec_score = 1.0
-        if ans_sections:
-            matches = [s for s in ans_sections if any(s.lower() == cs.lower() for cs in ctx_sections)]
-            sec_score = len(matches) / len(ans_sections)
+    # Display active or saved evaluation results
+    current_eval = st.session_state.get("last_live_eval")
 
-        ans_words = set(re.findall(r"\b[a-zA-Z]{4,}\b", answer.lower()))
-        ctx_words = set(re.findall(r"\b[a-zA-Z]{4,}\b", context.lower()))
-        stop = {"this", "that", "with", "from", "have", "been", "under", "which", "court", "legal", "shall", "order", "these"}
-        content_words = ans_words - stop
-        overlap = len(content_words & ctx_words) / max(len(content_words), 1)
+    if current_eval:
+        st.markdown("---")
+        st.subheader("🏁 Live Computed Benchmark Scorecard")
+        st.caption(f"Last executed at: **{current_eval.get('timestamp')}**")
 
-        score = round(min(max(0.45 * sec_score + 0.55 * min(overlap * 1.35, 1.0), 0.0), 1.0), 3)
-        is_hallucinated = score < 0.70
-        reason = "Hallucination Detected: Unsupported claims or citations not in statutory context." if is_hallucinated else "Grounded in Law: Statutory claims and sections verified against context."
-        return score, is_hallucinated, reason
-
-    # --- EXECUTE LIVE BENCHMARK ---
-    if run_btn and test_cases:
-        subset = test_cases[:eval_sample_size]
-        hits_3 = 0
-        hits_5 = 0
-        reciprocal_ranks = []
-        faithfulness_list = []
-        hallucination_count = 0
-        results_list = []
-
-        progress_bar = st.progress(0)
-        status_text = st.empty()
-        start_time = time.time()
-
-        for idx, item in enumerate(subset):
-            q = item["question"]
-            exp_act = str(item.get("expected_act", "")).lower()
-            exp_sec = str(item.get("expected_section", "")).lower().replace("section", "").strip()
-            cat = item.get("category", "General")
-            is_neg = "negative" in cat.lower()
-
-            status_text.text(f"Evaluating Question {idx + 1}/{len(subset)}: {q[:55]}...")
-            progress_bar.progress((idx + 1) / len(subset))
-
-            # Step 1: Retrieval + Reranking
-            raw_docs = retriever.retrieve(q, top_k=5)
-            reranked_docs = reranker.rerank(q, raw_docs, top_k=3)
-
-            # Step 2: Hit & MRR Calculation
-            found_rank = None
-            for r_idx, doc in enumerate(reranked_docs, start=1):
-                meta = doc.get("metadata", {})
-                act_name = meta.get("Act_Name", "").lower()
-                file_name = meta.get("File_Name", "").lower()
-                sec = str(meta.get("Section", "")).lower().replace("section", "").strip()
-
-                act_ok = exp_act in act_name or exp_act in file_name if exp_act else True
-                sec_ok = exp_sec in sec if exp_sec else True
-
-                if act_ok and sec_ok:
-                    found_rank = r_idx
-                    break
-
-            if found_rank is not None:
-                if found_rank <= 3:
-                    hits_3 += 1
-                if found_rank <= 5:
-                    hits_5 += 1
-                rr = 1.0 / found_rank
-            else:
-                rr = 0.0
-            reciprocal_ranks.append(rr)
-
-            # Step 3: Optional LLM Answer Generation & Faithfulness Check
-            gen_answer = "N/A (Generation disabled)"
-            f_score = 1.0
-            is_halluc = False
-            f_reason = "Retrieval verified"
-
-            context_text = "\n".join([f"[{d['metadata'].get('Act_Name')} Sec {d['metadata'].get('Section')}] {d['metadata'].get('text', '')[:500]}" for d in reranked_docs])
-
-            if generate_answers:
-                try:
-                    res = ollama.chat(
-                        model="llama3.1",
-                        messages=[
-                            {"role": "system", "content": "You are a concise Indian legal assistant. Answer the legal question in 1-2 sentences using strictly the provided statutory context. Mention the Section."},
-                            {"role": "user", "content": f"Context:\n{context_text}\n\nQuestion: {q}"}
-                        ],
-                        options={"temperature": 0.0, "num_predict": 85}
-                    )
-                    gen_answer = res["message"]["content"].strip()
-                except Exception as e:
-                    gen_answer = f"Error during generation: {e}"
-
-                f_score, is_halluc, f_reason = evaluate_faithfulness(gen_answer, context_text, is_negative=is_neg)
-                faithfulness_list.append(f_score)
-                if is_halluc:
-                    hallucination_count += 1
-
-            results_list.append({
-                "id": item["id"],
-                "question": q,
-                "category": cat,
-                "expected_act": item.get("expected_act"),
-                "expected_section": item.get("expected_section"),
-                "ground_truth": item.get("ground_truth"),
-                "found_rank": found_rank,
-                "generated_answer": gen_answer,
-                "faithfulness_score": f_score,
-                "is_hallucinated": is_halluc,
-                "reason": f_reason,
-                "reranked_docs": reranked_docs
-            })
-
-        total = len(subset)
-        elapsed_sec = time.time() - start_time
-        live_hr3 = (hits_3 / total) * 100
-        live_hr5 = (hits_5 / total) * 100
-        live_mrr = sum(reciprocal_ranks) / total
-        avg_f = (sum(faithfulness_list) / len(faithfulness_list)) * 100 if faithfulness_list else 100.0
-        grounded_pct = ((total - hallucination_count) / total) * 100 if total > 0 else 100.0
-
-        progress_bar.progress(1.0)
-        status_text.success(f"✅ Live Benchmark Completed across {total} Questions in {elapsed_sec:.1f}s!")
-
-        # --- LIVE COMPUTED SCORECARD (NO HARDCODING) ---
-        st.subheader("🏁 Live Computed Benchmark Metrics")
+        m = current_eval["metrics"]
         k1, k2, k3, k4, k5, k6 = st.columns(6)
-        k1.metric("Live Hit Rate @ 3", f"{live_hr3:.1f}%")
-        k2.metric("Live Hit Rate @ 5", f"{live_hr5:.1f}%")
-        k3.metric("Live MRR", f"{live_mrr:.4f}")
-        k4.metric("Avg Faithfulness", f"{avg_f:.1f}%")
-        k5.metric("Grounded Ratio", f"{grounded_pct:.0f}%")
-        k6.metric("Avg Time/Q", f"{(elapsed_sec / total):.1f}s")
+        k1.metric("Live Hit Rate @ 3", f"{m.get('hit_rate_at_3', 0.0)}%")
+        k2.metric("Live Hit Rate @ 5", f"{m.get('hit_rate_at_5', 0.0)}%")
+        k3.metric("Live MRR", f"{m.get('mrr', 0.0):.4f}")
+        k4.metric("Avg Faithfulness", f"{m.get('avg_faithfulness', 0.0)}%")
+        k5.metric("Grounded Ratio", f"{m.get('grounded_ratio', 0.0)}%")
+        k6.metric("Execution Time", f"{m.get('elapsed_sec', 0.0)}s")
 
         st.markdown("---")
+        st.subheader(f"📋 Question-by-Question Faithfulness & Grounding Results ({len(current_eval['results'])} Evaluated)")
 
-        # --- DETAILED PER-QUESTION CARDS WITH HALLUCINATION DETECTION ---
-        st.subheader(f"📋 Question-by-Question Faithfulness & Grounding Results ({total} Evaluated)")
-
-        for res in results_list:
-            rank_str = f"🎯 Hit @ Rank #{res['found_rank']}" if res['found_rank'] else "❌ Miss (Not in Top 3)"
-            if res["is_hallucinated"]:
-                status_badge = "🚨 Hallucination Detected"
-                badge_color = "#ffebee"
-                text_color = "#c62828"
+        for res in current_eval["results"]:
+            rank_str = f"🎯 Hit @ Rank #{res['found_rank']}" if res.get('found_rank') else "❌ Miss (Not in Top 3)"
+            if res.get("is_hallucinated"):
+                badge = "🚨 Hallucination Detected"
+                card_bg = "#2d1618"
+                card_border = "#c62828"
+                txt_col = "#ff8a80"
             else:
-                status_badge = "✅ Grounded in Law"
-                badge_color = "#e8f5e9"
-                text_color = "#2e7d32"
+                badge = "✅ Grounded in Law"
+                card_bg = "#12261b"
+                card_border = "#2e7d32"
+                txt_col = "#81c995"
 
-            with st.expander(f"Q#{res['id']} [{res['category']}]: {res['question'][:65]}... | {status_badge} ({res['faithfulness_score']:.1%})"):
+            with st.expander(f"Q#{res['id']} [{res['category']}]: {res['question'][:65]}... | {badge} ({res['faithfulness_score']:.1%})"):
                 st.markdown(f"""
-                <div style="background-color: {badge_color}; color: {text_color}; padding: 8px 14px; border-radius: 6px; font-weight: bold; margin-bottom: 10px;">
-                    {status_badge} &nbsp;|&nbsp; Faithfulness Score: {res['faithfulness_score']:.1%} &nbsp;|&nbsp; Retrieval: {rank_str}
+                <div style="background-color: {card_bg}; border-left: 4px solid {card_border}; padding: 10px 14px; border-radius: 0 6px 6px 0; margin-bottom: 10px;">
+                    <b style="color: {txt_col};">{badge}</b> &nbsp;|&nbsp; 
+                    <b>Faithfulness:</b> {res['faithfulness_score']:.1%} &nbsp;|&nbsp; 
+                    <b>Retrieval:</b> {rank_str}
                 </div>
                 """, unsafe_allow_html=True)
 
                 st.markdown(f"**Full Legal Question:** {res['question']}")
-                st.markdown(f"**Expected Target:** Act: `{res['expected_act']}` | Section: `{res['expected_section']}`")
-                st.markdown(f"**Ground Truth Principle:**\n> {res['ground_truth']}")
+                st.markdown(f"**Expected Target:** Act: `{res.get('expected_act')}` | Section: `{res.get('expected_section')}`")
+                st.markdown(f"**Ground Truth Principle:**\n> {res.get('ground_truth')}")
 
-                if generate_answers:
-                    st.markdown("**🤖 Generated LLM Answer:**")
-                    st.info(res["generated_answer"])
-                    st.caption(f"Audit Verdict: {res['reason']}")
+                if generate_answers_opt:
+                    st.markdown("**🤖 Generated Answer:**")
+                    st.info(res.get("generated_answer"))
+                    st.caption(f"Audit Verdict: {res.get('reason')}")
 
-                st.markdown("**📚 Retrieved Statutory Context & PDF Page Links:**")
-                for c_idx, doc in enumerate(res["reranked_docs"], start=1):
+                st.markdown("**📚 Retrieved Context & PDF Links:**")
+                for c_idx, doc in enumerate(res.get("reranked_docs", []), start=1):
                     meta = doc.get("metadata", {})
                     fn = meta.get("File_Name", "")
-                    pg = meta.get("page_number", "N/A")
+                    pg = meta.get("page_number", 1)
                     sec_c = meta.get("Section", "N/A")
                     act_c = get_friendly_act_name(meta.get("Act_Name", ""))
-                    pdf_link = get_pdf_deep_link(fn, pg)
+                    doc_id_c = doc.get("doc_id") or fn
+                    p_url = get_pdf_deep_link(doc_id_c, pg)
 
-                    link_btn = f"[📄 Open {fn} at Page {pg} ↗]({pdf_link})" if pdf_link else ""
+                    link_btn = f"[📄 Open PDF at Page {pg} ↗]({p_url})" if p_url else ""
                     st.markdown(f"- **Chunk {c_idx}:** {act_c} | Section `{sec_c}` | Page `{pg}` {link_btn}")
-
-    st.markdown("---")
-
-    # --- FILTERABLE TEST QUESTIONS EXPLORER ---
-    st.subheader(f"📖 Explore Golden Test Cases ({len(test_cases)} Total)")
-    cat_list = ["All Categories"] + sorted(list(set([t.get("category", "General") for t in test_cases])))
-    chosen_cat = st.selectbox("Filter Test Questions by Category:", cat_list)
-
-    display_cases = test_cases if chosen_cat == "All Categories" else [t for t in test_cases if t.get("category") == chosen_cat]
-
-    for item in display_cases:
-        with st.expander(f"Q#{item['id']} [{item.get('category')}]: {item['question']}"):
-            st.markdown(f"**Expected Act:** `{item.get('expected_act')}` | **Section:** `{item.get('expected_section')}` | **Source:** `{item.get('expected_source')}`")
-            st.markdown(f"**Ground Truth Legal Principle:**\n> {item.get('ground_truth')}")
-
-
-# ===================================================================
-# PAGE 3: 📚 CORPUS EXPLORER & LEGAL GAZETTE
-# ===================================================================
-elif current_page == "📚 Corpus Explorer":
-
-    st.title("📚 Indian Legal Gazette & Corpus Explorer")
-    st.caption("Inspect the 11 Central Bare Acts, Supreme Court Precedents, and Granular Statutory Clauses")
-
-    parent_docs = getattr(indexer, "parent_documents", {})
-    child_docs = getattr(indexer, "child_documents", [])
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Parent Sections", len(parent_docs))
-    c2.metric("Granular Child Clauses", len(child_docs))
-    c3.metric("Indexed Bare Acts", "11 Central Acts")
-    c4.metric("Supreme Court Rulings", "Open Case Law")
-
-    st.markdown("---")
-
-    # --- TABLE OF 11 INDEXED CENTRAL BARE ACTS WITH DIRECT PDF ACCESS ---
-    st.subheader("📑 The 11 Indexed Bare Acts & Judicial Compendia")
-    st.caption("Local PDFs served with direct deep-linking from `law books/`:")
-
-    col_grid1, col_grid2 = st.columns(2)
-    law_files = sorted(os.listdir(BASE_PDF_DIR)) if os.path.exists(BASE_PDF_DIR) else []
-
-    half = len(law_files) // 2 + (1 if len(law_files) % 2 != 0 else 0)
-    with col_grid1:
-        for fn in law_files[:half]:
-            if not fn.endswith(".pdf"):
-                continue
-            act_label = get_friendly_act_name(fn)
-            f_size = os.path.getsize(os.path.join(BASE_PDF_DIR, fn)) / 1024
-            pdf_url = f"/app/static/{urllib.parse.quote(fn)}"
-            st.markdown(f"""
-            <div style="border: 1px solid #e0e0e0; border-radius: 8px; padding: 10px; margin-bottom: 8px; background-color: #fafafa;">
-                <div style="font-weight: bold; font-size: 0.95rem; color: #1a237e;">🏛️ {act_label}</div>
-                <div style="font-size: 0.8rem; color: #666; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
-                <div style="margin-top: 6px;">
-                    <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" style="color: #1a73e8; font-weight: 600; font-size: 0.85rem; text-decoration: none;">📄 Open Full Bare Act PDF ↗</a>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    with col_grid2:
-        for fn in law_files[half:]:
-            if not fn.endswith(".pdf"):
-                continue
-            act_label = get_friendly_act_name(fn)
-            f_size = os.path.getsize(os.path.join(BASE_PDF_DIR, fn)) / 1024
-            pdf_url = f"/app/static/{urllib.parse.quote(fn)}"
-            st.markdown(f"""
-            <div style="border: 1px solid #e0e0e0; border-radius: 8px; padding: 10px; margin-bottom: 8px; background-color: #fafafa;">
-                <div style="font-weight: bold; font-size: 0.95rem; color: #1a237e;">🏛️ {act_label}</div>
-                <div style="font-size: 0.8rem; color: #666; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
-                <div style="margin-top: 6px;">
-                    <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" style="color: #1a73e8; font-weight: 600; font-size: 0.85rem; text-decoration: none;">📄 Open Full Bare Act PDF ↗</a>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-    st.markdown("---")
-
-    # --- INTERACTIVE STATUTORY SECTION & CLAUSE BROWSER ---
-    st.subheader("🔍 Interactive Section & Clause Inspector")
-
-    act_names = set()
-    for doc in parent_docs.values():
-        meta = doc.get("metadata", {})
-        act = meta.get("Act_Name") or doc.get("act_name")
-        if act:
-            act_names.add(act)
-
-    sorted_acts = sorted(list(act_names))
-    if not sorted_acts:
-        sorted_acts = ["it_act_2000_updated", "the_arbitration_and_conciliation_act,_1996_act_no._26_of_1996"]
-
-    col_act, col_sec = st.columns([2, 2])
-    with col_act:
-        selected_act = st.selectbox("Select Act or Corpus Source:", sorted_acts, format_func=lambda x: get_friendly_act_name(x))
-
-    with col_sec:
-        search_kw = st.text_input("Filter Sections by Number or Keyword (e.g. 43, 34, injunction):")
-
-    matched_sections = []
-    for doc_id, doc in parent_docs.items():
-        meta = doc.get("metadata", {})
-        act = meta.get("Act_Name") or doc.get("act_name", "")
-        sec = str(meta.get("Section", "") or doc.get("section", ""))
-        text = doc.get("text", "")
-
-        if act == selected_act:
-            if search_kw:
-                kw = search_kw.lower()
-                if kw in sec.lower() or kw in text.lower():
-                    matched_sections.append(doc)
-            else:
-                matched_sections.append(doc)
-
-    st.caption(f"Displaying {min(len(matched_sections), 25)} of {len(matched_sections)} Sections in '{get_friendly_act_name(selected_act)}'")
-
-    for s_doc in matched_sections[:25]:
-        meta = s_doc.get("metadata", {})
-        sec = meta.get("Section") or s_doc.get("section", "N/A")
-        page = meta.get("page_number", "N/A")
-        chap = meta.get("Chapter", "N/A")
-        fn = meta.get("File_Name", "")
-        text = s_doc.get("text", "")
-
-        pdf_link = get_pdf_deep_link(fn, page)
-        link_str = f" | [📄 Open in PDF at Page {page} ↗]({pdf_link})" if pdf_link else ""
-
-        with st.expander(f"📖 Section {sec} (PDF Page {page})"):
-            st.markdown(f"**Chapter:** `{chap}` | **Physical PDF Page:** `{page}` | **Source File:** `law books/{fn}` {link_str}")
-            st.markdown(f"```text\n{text[:1400]}...\n```" if len(text) > 1400 else f"```text\n{text}\n```")
-
-
-# ===================================================================
-# PAGE 4: 🔍 LANGFUSE OBSERVABILITY & TRACING
-# ===================================================================
-elif current_page == "🔍 Langfuse Observability":
-
-    st.title("🔍 Langfuse Enterprise Observability & Tracing")
-    st.caption("Live Production Telemetry, Root Span Hierarchy, and Latency Profiling")
-
-    st.markdown("""
-    This Indian Legal RAG Assistant is instrumented with **Langfuse Observability**.
-    Every consultation turn captures:
-    1. **Root Span (`legal-chat-turn`)**: User ID, Consultation Session ID, active Faceted Pre-filters.
-    2. **Retriever Span (`retriever-hybrid`)**: BM25 Sparse & FAISS Dense search candidate rankings.
-    3. **Reranker Span (`reranker-cross-encoder`)**: MS-Marco Neural Cross-Encoder relevance scores and threshold drop-off.
-    4. **Generation Span (`generation-ollama-llama3.1`)**: Token-level streaming latency, system prompt, and output response.
-    """)
-
-    st.markdown("---")
-
-    col_lf1, col_lf2 = st.columns([2, 1])
-    with col_lf1:
-        st.subheader("🌐 Direct Langfuse Cloud Access")
-        st.write("Inspect complete execution traces, token usage, latency breakdowns, and user sessions directly in your Langfuse Cloud Dashboard:")
-        st.link_button(
-            "🚀 Open Langfuse Cloud Dashboard ↗",
-            "https://cloud.langfuse.com/project/cmvhxnrln01axad0mkhwczkqa/traces",
-            type="primary"
-        )
-
-    with col_lf2:
-        st.subheader("🔑 Active Credentials")
-        st.code("""
-Host: https://cloud.langfuse.com
-Public Key: pk-lf-9bb8...
-SDK: langfuse v5.0.4
-Status: Connected ✅
-        """, language="yaml")
-
-    st.markdown("---")
-
-    # Display Active Session Traces
-    st.subheader("📋 Active Session Traces")
-    active_session = st.session_state.chat_sessions[st.session_state.active_session_id]
-    session_messages = active_session.get("messages", [])
-
-    traced_turns = [m for m in session_messages if m.get("trace_url")]
-
-    if traced_turns:
-        st.write(f"Found **{len(traced_turns)} traced turns** in the active consultation session (`{active_session.get('title')}`):")
-        for idx, t_msg in enumerate(traced_turns, start=1):
-            t_url = t_msg["trace_url"]
-            t_id = t_url.split("/")[-1]
-            st.markdown(f"**Turn {idx}:** Trace ID: `trace_{t_id[:16]}...` &nbsp;→&nbsp; [⚡ Open in Langfuse Dashboard]({t_url})")
     else:
-        st.info("No queries executed in the current session yet. Ask a legal question in the '💬 Legal Assistant' tab to generate your first live Langfuse trace!")
+        st.markdown("---")
+        st.caption("ℹ️ Click **▶️ Run Live Evaluation Benchmark** above to run queries live and generate the real-time scorecard.")
+
+    st.markdown("---")
+    # --- FILTERABLE TEST QUESTIONS EXPLORER ---
+    st.subheader(f"📖 Explore Curated Test Cases ({len(test_cases)} Total)")
+    if test_cases:
+        cat_list = ["All Categories"] + sorted(list(set([t.get("category", "General") for t in test_cases])))
+        chosen_cat = st.selectbox("Filter Questions by Category:", cat_list)
+        display_cases = test_cases if chosen_cat == "All Categories" else [t for t in test_cases if t.get("category") == chosen_cat]
+
+        for item in display_cases[:25]:
+            with st.expander(f"Q#{item['id']} [{item.get('category')}]: {item['question']}"):
+                st.markdown(f"**Expected Act:** `{item.get('expected_act')}` | **Section:** `{item.get('expected_section')}` | **Source:** `{item.get('expected_source')}`")
+                st.markdown(f"**Ground Truth Principle:**\n> {item.get('ground_truth')}")

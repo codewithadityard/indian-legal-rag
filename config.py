@@ -8,12 +8,23 @@ import re
 try:
     from dotenv import load_dotenv
     load_dotenv()
+    if not os.getenv("GROQ_API_KEY") and os.path.exists(".env.example"):
+        load_dotenv(".env.example")
 except ImportError:
     pass
+
+# Ensure offline huggingface loading without 5 retries / network freezes
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+if os.getenv("HF_HUB_OFFLINE") is None:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+if os.getenv("TRANSFORMERS_OFFLINE") is None:
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 
 # --- Storage & Index Paths ---
 BASE_PDF_DIR = os.getenv("PDF_STORAGE_DIR", "law books")
+PDF_DIR = BASE_PDF_DIR
+INDEX_DIR = os.getenv("INDEX_DIR", "indexes")
 SQLITE_DB_PATH = os.getenv("SQLITE_DB_PATH", os.path.join("data", "legal_rag.db"))
 QDRANT_PATH = os.getenv("QDRANT_PATH", "qdrant_storage")
 QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "legal_child_chunks")
@@ -24,7 +35,8 @@ EVAL_REPORT_PATH = os.getenv("EVAL_REPORT_PATH", "evaluation_report.md")
 # --- Model Configuration ---
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
 RERANKER_MODEL = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.1")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 

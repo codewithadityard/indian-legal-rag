@@ -19,6 +19,7 @@ from llm_client import LLMRouter
 from query_condenser import condense_query
 from reranker import DocumentReranker
 from retriever import HybridRetriever
+from self_rag import SelfRAGEngine, generate_legal_memo_markdown
 
 
 def _sse_event(event_name: str, payload: Dict[str, Any]) -> str:
@@ -47,11 +48,13 @@ class LegalRAGService:
         self.reranker = reranker or DocumentReranker()
         self.llm_router = llm_router or LLMRouter()
         self.generator = AnswerGenerator(llm_router=self.llm_router)
+        self.self_rag = SelfRAGEngine(llm_router=self.llm_router)
         self.pipeline = GuardedHyDERetriever(
             retriever=self.retriever,
             reranker=self.reranker,
             concept_generator=self.llm_router.as_concept_generator(),
             min_relevance_threshold=0.0,
+            self_rag_engine=self.self_rag,
         )
 
     def startup_load(self) -> None:
@@ -66,26 +69,40 @@ class LegalRAGService:
     def list_documents(self, doc_type: Optional[str] = None) -> List[Dict[str, Any]]:
         docs = self.indexer.db.list_documents(doc_type=doc_type)
         for d in docs:
-            d["pdf_url"] = self.retriever.build_pdf_url(d["doc_id"], 1)
+            has_pdf = bool(self.get_pdf_file_path(d["doc_id"]))
+            d["has_pdf"] = has_pdf
+            d["pdf_url"] = self.retriever.build_pdf_url(d["doc_id"], 1) if has_pdf else None
         return docs
 
     def search_documents(self, query: str, limit: int = 8) -> List[Dict[str, Any]]:
         return self.retriever.resolve_document_or_header(query=query, limit=limit, min_score=0.50)
 
     def get_pdf_file_path(self, doc_id: str) -> Optional[str]:
-        """Safely resolves the on-disk PDF path for a `doc_id` without path traversal."""
+        """Safely resolves the on-disk PDF path for a `doc_id` or filename without path traversal."""
         doc = self.indexer.db.get_document_by_id(doc_id)
         if not doc:
-            return None
-        raw_path = doc.get("file_path")
-        if raw_path and os.path.isfile(raw_path):
-            return os.path.abspath(raw_path)
+            for d in self.indexer.db.list_documents():
+                if d.get("file_name") == doc_id or d.get("doc_id") == doc_id:
+                    doc = d
+                    break
 
-        safe_name = os.path.basename(doc["file_name"])
+        if doc:
+            raw_path = doc.get("file_path")
+            if raw_path and os.path.isfile(raw_path):
+                return os.path.abspath(raw_path)
+            safe_name = os.path.basename(doc.get("file_name", ""))
+            candidate = os.path.abspath(os.path.join(self.pdf_dir, safe_name))
+            if os.path.isfile(candidate):
+                return candidate
+
+        safe_name = os.path.basename(doc_id)
         candidate = os.path.abspath(os.path.join(self.pdf_dir, safe_name))
         base_abs = os.path.abspath(self.pdf_dir)
-        if os.path.commonpath([base_abs, candidate]) == base_abs and os.path.isfile(candidate):
-            return candidate
+        try:
+            if os.path.commonpath([base_abs, candidate]) == base_abs and os.path.isfile(candidate):
+                return candidate
+        except Exception:
+            pass
         return None
 
     def ingest_uploaded_pdf(self, file_name: str, file_bytes: bytes) -> Dict[str, Any]:
@@ -183,6 +200,7 @@ class LegalRAGService:
             matched_docs = result.get("matched_docs", [])
             reranked_docs = result.get("documents", [])
             citations = self._format_citations(reranked_docs)
+            self_rag_retrieval = result.get("self_rag", {})
 
             tracer.trace_retriever(search_query, reranked_docs, result.get("applied_filters"))
             tracer.trace_reranker(search_query, reranked_docs)
@@ -198,6 +216,7 @@ class LegalRAGService:
                     "applied_filters": result.get("applied_filters", {}),
                     "matched_docs": matched_docs,
                     "citations": citations,
+                    "self_rag": self_rag_retrieval,
                 },
             )
 
@@ -207,6 +226,17 @@ class LegalRAGService:
                 if root_span:
                     root_span.update(output=denial_msg)
                 yield _sse_event("token", {"token": denial_msg})
+                denial_self_rag = {
+                    **self_rag_retrieval,
+                    "issup_token": "[ISSUP: Fully Supported (Safe Abstention)]",
+                    "isuse_token": "[ISUSE: 5/5]",
+                    "support_score": 1.0,
+                    "grounded": True,
+                    "cited_sections": [],
+                    "verified_sections": [],
+                    "unverified_sections": [],
+                    "self_corrected": False,
+                }
                 db.add_message(
                     session_id=session_id,
                     role="assistant",
@@ -215,6 +245,7 @@ class LegalRAGService:
                     matched_docs=matched_docs,
                     provider="denial_gate",
                     trace_url=tracer.get_current_trace_url(),
+                    self_rag=denial_self_rag,
                 )
                 yield _sse_event(
                     "done",
@@ -223,6 +254,7 @@ class LegalRAGService:
                         "model": "cross-encoder-gate",
                         "fallback_triggered": False,
                         "citation_audit": {"grounded": True, "cited_sections": [], "unverified_sections": []},
+                        "self_rag": denial_self_rag,
                         "trace_url": tracer.get_current_trace_url(),
                     },
                 )
@@ -237,6 +269,17 @@ class LegalRAGService:
                     "Click the document card to open the PDF directly in the side viewer."
                 )
                 yield _sse_event("token", {"token": direct_msg})
+                direct_self_rag = {
+                    **self_rag_retrieval,
+                    "issup_token": "[ISSUP: Fully Supported]",
+                    "isuse_token": "[ISUSE: 5/5]",
+                    "support_score": 1.0,
+                    "grounded": True,
+                    "cited_sections": [],
+                    "verified_sections": [],
+                    "unverified_sections": [],
+                    "self_corrected": False,
+                }
                 db.add_message(
                     session_id=session_id,
                     role="assistant",
@@ -245,6 +288,7 @@ class LegalRAGService:
                     matched_docs=matched_docs,
                     provider="direct_lookup",
                     trace_url=tracer.get_current_trace_url(),
+                    self_rag=direct_self_rag,
                 )
                 yield _sse_event(
                     "done",
@@ -253,6 +297,7 @@ class LegalRAGService:
                         "model": "sqlite-header-resolver",
                         "fallback_triggered": False,
                         "citation_audit": {"grounded": True, "cited_sections": [], "unverified_sections": []},
+                        "self_rag": direct_self_rag,
                         "trace_url": tracer.get_current_trace_url(),
                     },
                 )
@@ -296,7 +341,30 @@ class LegalRAGService:
                 yield _sse_event("token", {"token": fallback_err})
 
             full_answer = "".join(full_answer_parts)
+
+            # 6. Self-RAG Gate 3 & 4: [ISSUP] Grounding Audit, [ISUSE] & Self-Correction Loop
+            support_audit = self.self_rag.evaluate_support_and_utility(full_answer, reranked_docs)
+            if support_audit.get("needs_correction"):
+                corrected_answer, support_audit = self.self_rag.self_correct_answer(
+                    user_query=user_query,
+                    draft_answer=full_answer,
+                    retrieved_chunks=reranked_docs,
+                    support_audit=support_audit,
+                    formatted_context=context_str,
+                )
+                if support_audit.get("self_corrected") and corrected_answer != full_answer:
+                    full_answer = corrected_answer
+                    correction_notice = (
+                        "\n\n---\n*🧠 **Self-RAG Self-Correction Applied:** Unverified statutory reference(s) "
+                        "removed; response constrained strictly to retrieved Bare Act clauses.*"
+                    )
+                    yield _sse_event("token", {"token": correction_notice})
+
             citation_audit = self.generator.verify_citations_against_context(full_answer, reranked_docs)
+            self_rag_report = {
+                **self_rag_retrieval,
+                **support_audit,
+            }
             trace_url = tracer.get_current_trace_url()
 
             if root_span:
@@ -306,6 +374,8 @@ class LegalRAGService:
                         "provider": provider_meta.get("provider"),
                         "fallback_triggered": provider_meta.get("fallback_triggered"),
                         "citation_grounded": citation_audit["grounded"],
+                        "self_rag_issup": self_rag_report.get("issup_token"),
+                        "self_rag_rewrite": self_rag_report.get("rewrite_triggered"),
                     },
                 )
 
@@ -317,6 +387,7 @@ class LegalRAGService:
                 matched_docs=matched_docs,
                 provider=provider_meta.get("provider"),
                 trace_url=trace_url,
+                self_rag=self_rag_report,
             )
 
             yield _sse_event(
@@ -327,6 +398,14 @@ class LegalRAGService:
                     "fallback_triggered": provider_meta.get("fallback_triggered", False),
                     "fallback_reason": provider_meta.get("fallback_reason"),
                     "citation_audit": citation_audit,
+                    "self_rag": self_rag_report,
                     "trace_url": trace_url,
                 },
             )
+
+    def export_session_memo(self, session_id: str) -> Optional[str]:
+        """Generates a formal Legal Research Memorandum (.md) for a persisted session."""
+        session = self.indexer.db.get_session(session_id)
+        if not session:
+            return None
+        return generate_legal_memo_markdown(session)

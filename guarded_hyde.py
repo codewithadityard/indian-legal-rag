@@ -12,9 +12,11 @@ Production Guarded HyDE, Direct Document Lookup, and Confidence Denial Gate.
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+from self_rag import SelfRAGEngine
+
 
 class GuardedHyDERetriever:
-    """Orchestrates Document Lookup, Guarded HyDE, Hard Filtering, Reranking, and Denial Gate."""
+    """Orchestrates Document Lookup, Guarded HyDE, Hard Filtering, Reranking, Self-RAG [ISREL], and Denial Gate."""
 
     def __init__(
         self,
@@ -22,12 +24,14 @@ class GuardedHyDERetriever:
         reranker,
         concept_generator: Optional[Callable[[str, str], str]] = None,
         min_relevance_threshold: float = 0.0,
+        self_rag_engine: Optional[SelfRAGEngine] = None,
     ):
         self.retriever = retriever
         self.reranker = reranker
         self.indexer = retriever.indexer
         self.concept_generator = concept_generator
         self.min_relevance_threshold = min_relevance_threshold
+        self.self_rag = self_rag_engine or SelfRAGEngine()
 
         self.citation_pattern = re.compile(
             r"(?:sections?|secs?\.?|u/s|articles?|arts?\.?|order\s+\w+\s+rule)\s*\d+[A-Z]?",
@@ -207,14 +211,24 @@ class GuardedHyDERetriever:
         # surface the verified PDF deep-link immediately even if vector score is low.
         if is_direct_lookup and matched_docs:
             reranked_docs = self.reranker.rerank(query, candidate_docs, top_k=top_n) if candidate_docs else []
+            top_s = float(reranked_docs[0]["score"]) if reranked_docs else float(matched_docs[0]["match_score"])
             return {
                 "denied": False,
                 "mode": "direct_document_lookup",
                 "used_hyde": False,
-                "top_score": reranked_docs[0]["score"] if reranked_docs else matched_docs[0]["match_score"],
+                "top_score": top_s,
                 "matched_docs": matched_docs,
                 "documents": reranked_docs,
                 "applied_filters": applied_filters,
+                "self_rag": {
+                    "retrieve_token": "[Retrieve: Direct_PDF]",
+                    "isrel_token": "[ISREL: Relevant]",
+                    "initial_top_score": round(top_s, 4),
+                    "final_top_score": round(top_s, 4),
+                    "rewrite_triggered": False,
+                    "rewritten_query": None,
+                    "relevance_reason": "Direct document or header match resolved from SQLite registry.",
+                },
             }
 
         if not candidate_docs:
@@ -227,6 +241,15 @@ class GuardedHyDERetriever:
                 "applied_filters": applied_filters,
                 "answer": "I could not find any matching documents or statutory provisions in the database for your filter criteria.",
                 "documents": [],
+                "self_rag": {
+                    "retrieve_token": "[Retrieve: Yes]",
+                    "isrel_token": "[ISREL: Irrelevant]",
+                    "initial_top_score": None,
+                    "final_top_score": None,
+                    "rewrite_triggered": False,
+                    "rewritten_query": None,
+                    "relevance_reason": "No candidate chunks returned under active filters.",
+                },
             }
 
         reranked_docs = self.reranker.rerank(
@@ -235,9 +258,40 @@ class GuardedHyDERetriever:
             top_k=top_n,
             preserve_rank_order=True,
         )
+
+        # Self-RAG Gate 2 ([ISREL]): Critique passage relevance & run Corrective Query Rewrite if weak
+        def _second_pass_retrieve_and_rerank(rewritten_q: str) -> List[Dict[str, Any]]:
+            retry_candidates = self.retriever.retrieve(
+                query=rewritten_q,
+                top_k=top_k,
+                source_filter=source_filter,
+                act_filter=act_filter,
+                court_filter=court_filter,
+                year_filter=year_filter,
+                section_filter=section_filter,
+                doc_ids=effective_doc_ids,
+            )
+            if not retry_candidates:
+                return []
+            return self.reranker.rerank(
+                query=query,
+                documents=retry_candidates,
+                top_k=top_n,
+                preserve_rank_order=True,
+            )
+
+        reranked_docs, self_rag_meta = self.self_rag.retrieve_with_self_reflection(
+            query=query,
+            initial_docs=reranked_docs,
+            retrieve_and_rerank_fn=_second_pass_retrieve_and_rerank,
+            top_n=top_n,
+            is_direct_lookup=is_direct_lookup,
+            matched_docs=matched_docs,
+        )
         top_score = float(reranked_docs[0]["score"]) if reranked_docs else -10.0
 
         if top_score < self.min_relevance_threshold and not matched_docs:
+            self_rag_meta["isrel_token"] = "[ISREL: Irrelevant]"
             return {
                 "denied": True,
                 "mode": "denial_gate",
@@ -250,6 +304,7 @@ class GuardedHyDERetriever:
                     "Please specify the Act name, Section number, or document title."
                 ),
                 "documents": [],
+                "self_rag": self_rag_meta,
             }
 
         return {
@@ -260,4 +315,5 @@ class GuardedHyDERetriever:
             "matched_docs": matched_docs,
             "documents": reranked_docs,
             "applied_filters": applied_filters,
+            "self_rag": self_rag_meta,
         }

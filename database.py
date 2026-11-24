@@ -45,96 +45,128 @@ class LegalDatabase:
             os.makedirs(parent_dir, exist_ok=True)
         self.init_schema()
 
+    def _create_connection(self):
+        try:
+            conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+            except Exception:
+                pass
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;")
+            return conn, False
+        except sqlite3.OperationalError:
+            abs_path = os.path.abspath(self.db_path).replace("\\", "/")
+            uri = f"file:///{abs_path}?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True, timeout=30.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            return conn, True
+
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
+        conn, is_readonly = self._create_connection()
         try:
-            conn.execute("PRAGMA foreign_keys = ON;")
-            conn.execute("PRAGMA journal_mode = WAL;")
             yield conn
-            conn.commit()
+            if not is_readonly:
+                conn.commit()
         except Exception:
-            conn.rollback()
+            if not is_readonly:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
             raise
         finally:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def init_schema(self) -> None:
         """Creates all relational tables and lookup indexes if they do not exist."""
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS documents (
-                    doc_id TEXT PRIMARY KEY,
-                    file_name TEXT UNIQUE NOT NULL,
-                    act_name TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    normalized_name TEXT NOT NULL,
-                    doc_type TEXT NOT NULL DEFAULT 'statute',
-                    court TEXT,
-                    year TEXT,
-                    page_count INTEGER DEFAULT 0,
-                    file_size_bytes INTEGER DEFAULT 0,
-                    file_path TEXT,
-                    created_at TEXT NOT NULL
-                );
+        try:
+            with self._connect() as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS documents (
+                        doc_id TEXT PRIMARY KEY,
+                        file_name TEXT UNIQUE NOT NULL,
+                        act_name TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        normalized_name TEXT NOT NULL,
+                        doc_type TEXT NOT NULL DEFAULT 'statute',
+                        court TEXT,
+                        year TEXT,
+                        page_count INTEGER DEFAULT 0,
+                        file_size_bytes INTEGER DEFAULT 0,
+                        file_path TEXT,
+                        created_at TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS document_headers (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
-                    header_text TEXT NOT NULL,
-                    header_normalized TEXT NOT NULL,
-                    header_level TEXT NOT NULL DEFAULT 'heading',
-                    page_number INTEGER NOT NULL DEFAULT 1
-                );
+                    CREATE TABLE IF NOT EXISTS document_headers (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+                        header_text TEXT NOT NULL,
+                        header_normalized TEXT NOT NULL,
+                        header_level TEXT NOT NULL DEFAULT 'heading',
+                        page_number INTEGER NOT NULL DEFAULT 1
+                    );
 
-                CREATE TABLE IF NOT EXISTS parent_chunks (
-                    parent_id TEXT PRIMARY KEY,
-                    doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
-                    file_name TEXT NOT NULL,
-                    act_name TEXT NOT NULL,
-                    doc_type TEXT NOT NULL DEFAULT 'statute',
-                    chapter TEXT,
-                    topic TEXT,
-                    section TEXT,
-                    court TEXT,
-                    year TEXT,
-                    start_page INTEGER DEFAULT 1,
-                    end_page INTEGER DEFAULT 1,
-                    title TEXT,
-                    text TEXT NOT NULL,
-                    summary TEXT,
-                    metadata_json TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS parent_chunks (
+                        parent_id TEXT PRIMARY KEY,
+                        doc_id TEXT NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+                        file_name TEXT NOT NULL,
+                        act_name TEXT NOT NULL,
+                        doc_type TEXT NOT NULL DEFAULT 'statute',
+                        chapter TEXT,
+                        topic TEXT,
+                        section TEXT,
+                        court TEXT,
+                        year TEXT,
+                        start_page INTEGER DEFAULT 1,
+                        end_page INTEGER DEFAULT 1,
+                        title TEXT,
+                        text TEXT NOT NULL,
+                        summary TEXT,
+                        metadata_json TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS sessions (
-                    session_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        session_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
 
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    citations_json TEXT NOT NULL DEFAULT '[]',
-                    matched_docs_json TEXT NOT NULL DEFAULT '[]',
-                    provider TEXT,
-                    trace_url TEXT,
-                    created_at TEXT NOT NULL
-                );
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                        role TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        citations_json TEXT NOT NULL DEFAULT '[]',
+                        matched_docs_json TEXT NOT NULL DEFAULT '[]',
+                        self_rag_json TEXT NOT NULL DEFAULT '{}',
+                        provider TEXT,
+                        trace_url TEXT,
+                        created_at TEXT NOT NULL
+                    );
 
-                CREATE INDEX IF NOT EXISTS idx_docs_norm ON documents(normalized_name);
-                CREATE INDEX IF NOT EXISTS idx_headers_norm ON document_headers(header_normalized);
-                CREATE INDEX IF NOT EXISTS idx_headers_doc ON document_headers(doc_id);
-                CREATE INDEX IF NOT EXISTS idx_parents_doc ON parent_chunks(doc_id);
-                CREATE INDEX IF NOT EXISTS idx_parents_file ON parent_chunks(file_name);
-                CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
-                """
-            )
+                    CREATE INDEX IF NOT EXISTS idx_docs_norm ON documents(normalized_name);
+                    CREATE INDEX IF NOT EXISTS idx_headers_norm ON document_headers(header_normalized);
+                    CREATE INDEX IF NOT EXISTS idx_headers_doc ON document_headers(doc_id);
+                    CREATE INDEX IF NOT EXISTS idx_parents_doc ON parent_chunks(doc_id);
+                    CREATE INDEX IF NOT EXISTS idx_parents_file ON parent_chunks(file_name);
+                    CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+                    """
+                )
+                try:
+                    conn.execute("ALTER TABLE messages ADD COLUMN self_rag_json TEXT NOT NULL DEFAULT '{}'")
+                except Exception:
+                    pass
+        except sqlite3.OperationalError:
+            # Read-only database already exists and schema is loaded
+            pass
 
     # -----------------------------------------------------------------
     # DOCUMENT REGISTRY & DIRECT HEADER LOOKUP
@@ -473,12 +505,29 @@ class LegalDatabase:
             }
         return result
 
-    def get_parent_chunks_by_doc(self, doc_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_parent_chunks_by_doc(self, doc_id: str, limit: int = 50, query: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM parent_chunks WHERE doc_id = ? ORDER BY start_page ASC LIMIT ?",
-                (doc_id, limit),
-            ).fetchall()
+            if query and query.strip():
+                clean_q = f"%{query.strip()}%"
+                rows = conn.execute(
+                    """
+                    SELECT * FROM parent_chunks 
+                    WHERE doc_id = ? AND (
+                        section LIKE ? 
+                        OR text LIKE ? 
+                        OR topic LIKE ? 
+                        OR chapter LIKE ? 
+                        OR title LIKE ?
+                    )
+                    ORDER BY start_page ASC LIMIT ?
+                    """,
+                    (doc_id, clean_q, clean_q, clean_q, clean_q, clean_q, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM parent_chunks WHERE doc_id = ? ORDER BY start_page ASC LIMIT ?",
+                    (doc_id, limit),
+                ).fetchall()
         return [
             {
                 "id": r["parent_id"],
@@ -558,27 +607,49 @@ class LegalDatabase:
         matched_docs: Optional[List[Dict[str, Any]]] = None,
         provider: Optional[str] = None,
         trace_url: Optional[str] = None,
+        self_rag: Optional[Dict[str, Any]] = None,
     ) -> int:
         now = _utc_now_iso()
         with self._connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO messages (
-                    session_id, role, content, citations_json, matched_docs_json,
-                    provider, trace_url, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    session_id,
-                    role,
-                    content,
-                    json.dumps(citations or [], ensure_ascii=False),
-                    json.dumps(matched_docs or [], ensure_ascii=False),
-                    provider,
-                    trace_url,
-                    now,
-                ),
-            )
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO messages (
+                        session_id, role, content, citations_json, matched_docs_json,
+                        self_rag_json, provider, trace_url, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        role,
+                        content,
+                        json.dumps(citations or [], ensure_ascii=False),
+                        json.dumps(matched_docs or [], ensure_ascii=False),
+                        json.dumps(self_rag or {}, ensure_ascii=False),
+                        provider,
+                        trace_url,
+                        now,
+                    ),
+                )
+            except sqlite3.OperationalError:
+                cur = conn.execute(
+                    """
+                    INSERT INTO messages (
+                        session_id, role, content, citations_json, matched_docs_json,
+                        provider, trace_url, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session_id,
+                        role,
+                        content,
+                        json.dumps(citations or [], ensure_ascii=False),
+                        json.dumps(matched_docs or [], ensure_ascii=False),
+                        provider,
+                        trace_url,
+                        now,
+                    ),
+                )
             conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
             return int(cur.lastrowid)
 
@@ -596,6 +667,11 @@ class LegalDatabase:
                 "content": r["content"],
                 "citations": json.loads(r["citations_json"]) if r["citations_json"] else [],
                 "matched_docs": json.loads(r["matched_docs_json"]) if r["matched_docs_json"] else [],
+                "self_rag": (
+                    json.loads(r["self_rag_json"])
+                    if ("self_rag_json" in r.keys() and r["self_rag_json"])
+                    else {}
+                ),
                 "provider": r["provider"],
                 "trace_url": r["trace_url"],
                 "created_at": r["created_at"],

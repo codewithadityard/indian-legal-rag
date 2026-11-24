@@ -61,7 +61,7 @@ class LLMRouter:
         ollama_client: Any = None,
     ):
         self.groq_api_key = (groq_api_key if groq_api_key is not None else os.getenv("GROQ_API_KEY", "")).strip()
-        self.groq_model = groq_model
+        self.groq_model = groq_model or GROQ_MODEL
         self.ollama_model = ollama_model
         self._groq_client = groq_client
         self._ollama_client = ollama_client
@@ -124,26 +124,27 @@ class LLMRouter:
         else:
             fallback_reason = "GROQ_API_KEY not configured or groq SDK unavailable"
 
-        # Fallback: Local Ollama
-        try:
-            ol = self._get_ollama_client()
-            res = ol.chat(
-                model=self.ollama_model,
-                messages=messages,
-                options={"temperature": temperature, "num_predict": max_tokens},
-            )
-            content = res["message"]["content"] or ""
-            return LLMResponse(
-                content=content.strip(),
-                provider="ollama",
-                model=self.ollama_model,
-                fallback_triggered=True,
-                fallback_reason=fallback_reason,
-            )
-        except Exception as ol_exc:
-            raise RuntimeError(
-                f"Both Groq ({fallback_reason}) and Ollama ({type(ol_exc).__name__}: {ol_exc}) failed."
-            ) from ol_exc
+        # Fallback: Local Ollama [COMMENTED OUT FOR NOW PER USER REQUEST]
+        # try:
+        #     ol = self._get_ollama_client()
+        #     res = ol.chat(
+        #         model=self.ollama_model,
+        #         messages=messages,
+        #         options={"temperature": temperature, "num_predict": max_tokens},
+        #     )
+        #     content = res["message"]["content"] or ""
+        #     return LLMResponse(
+        #         content=content.strip(),
+        #         provider="ollama",
+        #         model=self.ollama_model,
+        #         fallback_triggered=True,
+        #         fallback_reason=fallback_reason,
+        #     )
+        # except Exception as ol_exc:
+        #     raise RuntimeError(
+        #         f"Both Groq ({fallback_reason}) and Ollama ({type(ol_exc).__name__}: {ol_exc}) failed."
+        #     ) from ol_exc
+        raise RuntimeError(f"Groq generation failed: {fallback_reason}")
 
     # -----------------------------------------------------------------
     # STREAMING CHAT WITH PRE-TOKEN FALLBACK
@@ -196,20 +197,21 @@ class LLMRouter:
                 provider_meta["fallback_triggered"] = True
                 provider_meta["fallback_reason"] = "GROQ_API_KEY not configured or groq SDK unavailable"
 
-            # Fallback to local Ollama stream
-            provider_meta["provider"] = "ollama"
-            provider_meta["model"] = self.ollama_model
-            ol = self._get_ollama_client()
-            ol_stream = ol.chat(
-                model=self.ollama_model,
-                messages=messages,
-                options={"temperature": temperature, "num_predict": max_tokens},
-                stream=True,
-            )
-            for chunk in ol_stream:
-                content = chunk.get("message", {}).get("content")
-                if content:
-                    yield content
+            # Fallback to local Ollama stream [COMMENTED OUT FOR NOW PER USER REQUEST]
+            # provider_meta["provider"] = "ollama"
+            # provider_meta["model"] = self.ollama_model
+            # ol = self._get_ollama_client()
+            # ol_stream = ol.chat(
+            #     model=self.ollama_model,
+            #     messages=messages,
+            #     options={"temperature": temperature, "num_predict": max_tokens},
+            #     stream=True,
+            # )
+            # for chunk in ol_stream:
+            #     content = chunk.get("message", {}).get("content")
+            #     if content:
+            #         yield content
+            raise RuntimeError(f"Groq streaming failed: {provider_meta.get('fallback_reason')}")
 
         return _generator(), provider_meta
 

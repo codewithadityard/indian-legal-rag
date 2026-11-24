@@ -115,7 +115,14 @@ class HybridIndexer:
                 )
             else:
                 os.makedirs(self.qdrant_path, exist_ok=True)
-                self._qdrant_client = QdrantClient(path=self.qdrant_path)
+                try:
+                    self._qdrant_client = QdrantClient(path=self.qdrant_path)
+                except Exception as exc:
+                    print(
+                        f"Warning: Could not acquire exclusive lock on '{self.qdrant_path}' ({exc}). "
+                        "Falling back to in-memory Qdrant client."
+                    )
+                    self._qdrant_client = QdrantClient(":memory:")
         return self._qdrant_client
 
     # -----------------------------------------------------------------
