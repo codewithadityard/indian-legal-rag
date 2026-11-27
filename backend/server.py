@@ -114,12 +114,32 @@ def delete_document(doc_id: str):
 
 
 @app.get("/api/documents/{doc_id}/pdf")
-def serve_pdf(doc_id: str):
-    """Serves the raw PDF inline so browser & React viewer can deep-link to `#page=N`."""
+def serve_pdf(
+    doc_id: str,
+    highlight: Optional[str] = Query(default=None, description="Section number or text phrase to highlight in yellow"),
+    page: Optional[int] = Query(default=None, description="Target 1-indexed page number for highlight"),
+):
+    """Serves the PDF inline (with optional dynamic yellow PyMuPDF highlighting) so browser can deep-link to `#page=N`."""
+    from fastapi.responses import Response
+
     pdf_path = service.get_pdf_file_path(doc_id)
     if not pdf_path:
         raise HTTPException(status_code=404, detail="PDF file not found on server.")
     safe_name = os.path.basename(pdf_path)
+
+    if highlight and highlight.strip():
+        highlighted_bytes = service.get_highlighted_pdf_bytes(
+            pdf_path=pdf_path,
+            page_number=page,
+            highlight_query=highlight.strip(),
+        )
+        if highlighted_bytes:
+            return Response(
+                content=highlighted_bytes,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+            )
+
     return FileResponse(
         path=pdf_path,
         media_type="application/pdf",
@@ -141,7 +161,7 @@ def get_document_sections(
 
 
 # ---------------------------------------------------------------------
-# CHAT SESSIONS (SQLITE PERSISTENCE)
+# CHAT SESSIONS (SQLITE PERSISTENCE) & OFFICIAL PDF MEMO EXPORT
 # ---------------------------------------------------------------------
 @app.get("/api/sessions")
 def list_sessions():
@@ -174,6 +194,22 @@ def export_session_memo(session_id: str):
     return {"session_id": session_id, "memo_markdown": memo_md}
 
 
+@app.get("/api/sessions/{session_id}/memo.pdf")
+def export_session_memo_pdf(session_id: str):
+    """Feature #6: Returns an Official A4 PDF Legal Research Memorandum for a session."""
+    from fastapi.responses import Response
+
+    pdf_bytes = service.export_session_memo_pdf(session_id)
+    if pdf_bytes is None:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    safe_fn = f"Legal_Memo_{session_id}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{safe_fn}"'},
+    )
+
+
 @app.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str):
     deleted = service.indexer.db.delete_session(session_id)
@@ -186,8 +222,64 @@ def delete_session(session_id: str):
 
 
 # ---------------------------------------------------------------------
-# STREAMING RAG CHAT (SSE)
+# STREAMING RAG CHAT (SSE), VOICE TRANSCRIPTION & CONTRACT AUDITOR
 # ---------------------------------------------------------------------
+@app.post("/api/chat/transcribe")
+async def transcribe_voice_query(file: UploadFile = File(...)):
+    """Feature #7: Transcribes spoken Hindi, Hinglish, or English legal queries via Groq Whisper."""
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Audio recording is empty.")
+    try:
+        result = service.transcribe_audio(file.filename or "voice_query.wav", audio_bytes)
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Voice transcription failed: {exc}") from exc
+
+
+@app.post("/api/contracts/audit")
+async def audit_contract_document(
+    file: Optional[UploadFile] = File(default=None),
+    document_name: Optional[str] = Query(default="Uploaded Agreement"),
+    raw_text: Optional[str] = Query(default=None),
+    max_clauses: int = Query(default=8, ge=1, le=20),
+):
+    """Feature #3: Audits an uploaded contract PDF or text agreement against Indian Bare Acts."""
+    try:
+        pdf_bytes = None
+        doc_title = document_name or "Uploaded Agreement"
+        if file is not None:
+            pdf_bytes = await file.read()
+            if file.filename:
+                doc_title = file.filename
+        audit_res = service.audit_contract(
+            document_name=doc_title,
+            raw_text=raw_text,
+            pdf_bytes=pdf_bytes,
+            max_clauses=max_clauses,
+        )
+        return audit_res
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Contract audit failed: {exc}") from exc
+
+
+@app.post("/api/contracts/audit/text")
+def audit_contract_text(payload: Dict[str, Any]):
+    """Feature #3: JSON endpoint to audit pasted or sample contract text against Indian Bare Acts."""
+    try:
+        doc_title = payload.get("document_name") or "Indian Contract Agreement"
+        raw_text = payload.get("raw_text")
+        max_clauses = int(payload.get("max_clauses", 8))
+        return service.audit_contract(
+            document_name=doc_title,
+            raw_text=raw_text,
+            pdf_bytes=None,
+            max_clauses=max_clauses,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Contract audit failed: {exc}") from exc
+
+
 @app.post("/api/chat/stream")
 def chat_stream(req: ChatStreamRequest):
     stream = service.stream_chat_turn(

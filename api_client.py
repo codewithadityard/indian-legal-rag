@@ -72,6 +72,17 @@ class LegalRAGClient:
             print(f"Error fetching memo for session {session_id}: {e}")
         return None
 
+    def get_session_memo_pdf(self, session_id: str) -> Optional[bytes]:
+        """Fetches the Official A4 PDF Legal Research Memorandum (.pdf) for a session from the backend."""
+        try:
+            with httpx.Client(timeout=self.timeout) as client:
+                res = client.get(f"{self.base_url}/api/sessions/{session_id}/memo.pdf")
+                if res.status_code == 200:
+                    return res.content
+        except Exception as e:
+            print(f"Error fetching PDF memo for session {session_id}: {e}")
+        return None
+
     def delete_session(self, session_id: str) -> Optional[str]:
         """Deletes a session and returns the next active session_id."""
         try:
@@ -217,8 +228,47 @@ class LegalRAGClient:
         except Exception as e:
             return {"error": str(e)}
 
-    def build_pdf_url(self, doc_id_or_path: str, page_number: Any = 1) -> str:
-        """Returns the full browser URL for PDF streaming (never relative to Streamlit)."""
+    def transcribe_audio(self, file_name: str, audio_bytes: bytes) -> Dict[str, Any]:
+        """Sends recorded voice audio to /api/chat/transcribe (Groq Whisper)."""
+        try:
+            files = {"file": (file_name, audio_bytes, "audio/wav")}
+            with httpx.Client(timeout=45.0) as client:
+                res = client.post(f"{self.base_url}/api/chat/transcribe", files=files)
+                if res.status_code == 200:
+                    return res.json()
+                return {"error": res.text}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def audit_contract_pdf(self, file_name: str, file_bytes: bytes, max_clauses: int = 8) -> Dict[str, Any]:
+        """Uploads a contract PDF to /api/contracts/audit for statutory risk analysis."""
+        try:
+            files = {"file": (file_name, file_bytes, "application/pdf")}
+            params = {"document_name": file_name, "max_clauses": max_clauses}
+            with httpx.Client(timeout=180.0) as client:
+                res = client.post(f"{self.base_url}/api/contracts/audit", files=files, params=params)
+                if res.status_code == 200:
+                    return res.json()
+                return {"error": res.text}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def audit_contract_text(self, document_name: str, raw_text: str, max_clauses: int = 8) -> Dict[str, Any]:
+        """Sends contract text to /api/contracts/audit/text for statutory risk analysis."""
+        try:
+            payload = {"document_name": document_name, "raw_text": raw_text, "max_clauses": max_clauses}
+            with httpx.Client(timeout=180.0) as client:
+                res = client.post(f"{self.base_url}/api/contracts/audit/text", json=payload)
+                if res.status_code == 200:
+                    return res.json()
+                return {"error": res.text}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def build_pdf_url(self, doc_id_or_path: str, page_number: Any = 1, highlight: Optional[str] = None) -> str:
+        """Returns the full browser URL for PDF streaming (with optional dynamic yellow highlight)."""
+        import urllib.parse
+
         if not doc_id_or_path:
             return ""
         s = str(doc_id_or_path).strip()
@@ -227,5 +277,12 @@ class LegalRAGClient:
         if s.startswith("/"):
             return f"{self.base_url}{s}"
         page_str = str(page_number or 1).strip()
-        anchor = f"#page={page_str}" if page_str.isdigit() and int(page_str) >= 1 else ""
-        return f"{self.base_url}/api/documents/{s}/pdf{anchor}"
+        is_valid_pg = page_str.isdigit() and int(page_str) >= 1
+        anchor = f"#page={page_str}" if is_valid_pg else ""
+        params = {}
+        if highlight and str(highlight).strip() and str(highlight).strip().lower() not in {"n/a", "none", "general"}:
+            params["highlight"] = str(highlight).strip()[:80]
+            if is_valid_pg:
+                params["page"] = page_str
+        q_str = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return f"{self.base_url}/api/documents/{s}/pdf{q_str}{anchor}"

@@ -69,16 +69,100 @@ class LegalRAGService:
     def list_documents(self, doc_type: Optional[str] = None) -> List[Dict[str, Any]]:
         docs = self.indexer.db.list_documents(doc_type=doc_type)
         for d in docs:
-            has_pdf = bool(self.get_pdf_file_path(d["doc_id"]))
-            d["has_pdf"] = has_pdf
-            d["pdf_url"] = self.retriever.build_pdf_url(d["doc_id"], 1) if has_pdf else None
+            fn = str(d.get("file_name") or "")
+            raw_path = d.get("file_path")
+            candidate = os.path.abspath(os.path.join(self.pdf_dir, os.path.basename(fn))) if fn else ""
+            has_physical_pdf = bool(
+                fn.lower().endswith(".pdf")
+                and ((raw_path and os.path.isfile(raw_path)) or (candidate and os.path.isfile(candidate)))
+            )
+            d["has_pdf"] = has_physical_pdf
+            d["pdf_url"] = self.retriever.build_pdf_url(d["doc_id"], 1)
         return docs
 
     def search_documents(self, query: str, limit: int = 8) -> List[Dict[str, Any]]:
         return self.retriever.resolve_document_or_header(query=query, limit=limit, min_score=0.50)
 
+    def _generate_virtual_pdf(self, doc: Dict[str, Any]) -> Optional[str]:
+        """
+        Generates and caches a clean, paginated PDF using PyMuPDF (`fitz`) for documents
+        that originated from pre-chunked Qdrant collections (`law_Notes_local`) or
+        Supreme Court judgment datasets (`SC_Case_*`) where no physical PDF existed on disk.
+        """
+        try:
+            import fitz  # PyMuPDF
+        except ImportError:
+            return None
+
+        gen_dir = os.path.abspath(os.path.join("data", "generated_pdfs"))
+        os.makedirs(gen_dir, exist_ok=True)
+
+        doc_id = doc["doc_id"]
+        cached_pdf = os.path.join(gen_dir, f"{doc_id}.pdf")
+        if os.path.isfile(cached_pdf) and os.path.getsize(cached_pdf) > 0:
+            return cached_pdf
+
+        sections = self.indexer.db.get_parent_chunks_by_doc(doc_id, limit=5000)
+        if not sections:
+            return None
+
+        # Sort sections by start_page so #page=N jumps straight to the exact section!
+        sections.sort(key=lambda s: int(s.get("start_page") or s.get("metadata", {}).get("page_number") or 1))
+
+        pdf_doc = fitz.open()
+        title = doc.get("display_name") or doc.get("act_name") or doc.get("file_name") or "Legal Document"
+        court = doc.get("court") or "Indian Legal Corpus"
+        year = doc.get("year") or "N/A"
+
+        for idx, sec in enumerate(sections, start=1):
+            page = pdf_doc.new_page(width=595, height=842)  # Standard A4
+            sec_num = sec.get("section_number") or sec.get("metadata", {}).get("Section") or str(idx)
+            topic = sec.get("topic") or sec.get("metadata", {}).get("Topic") or ""
+            chapter = sec.get("chapter") or sec.get("metadata", {}).get("Chapter") or ""
+            body_text = (sec.get("text") or "").strip()
+
+            # Header banner
+            header_rect = fitz.Rect(36, 28, 559, 86)
+            page.draw_rect(header_rect, color=(0.18, 0.24, 0.35), fill=(0.94, 0.96, 0.99))
+            header_text = (
+                f"{title}\n"
+                f"Chapter / Law: {chapter[:80]}   |   Section: {sec_num}   |   Court: {court} ({year})   |   Page {idx}"
+            )
+            page.insert_textbox(
+                fitz.Rect(44, 34, 551, 82),
+                header_text,
+                fontsize=9.5,
+                fontname="helv",
+                color=(0.08, 0.14, 0.25),
+            )
+
+            if topic:
+                page.insert_textbox(
+                    fitz.Rect(36, 96, 559, 122),
+                    f"Section {sec_num}: {topic}",
+                    fontsize=11.5,
+                    fontname="hebo",
+                    color=(0.1, 0.1, 0.1),
+                )
+                body_top = 126
+            else:
+                body_top = 100
+
+            # Body text box
+            page.insert_textbox(
+                fitz.Rect(36, body_top, 559, 806),
+                body_text[:4500],
+                fontsize=10.0,
+                fontname="helv",
+                color=(0.12, 0.12, 0.12),
+            )
+
+        pdf_doc.save(cached_pdf)
+        pdf_doc.close()
+        return cached_pdf
+
     def get_pdf_file_path(self, doc_id: str) -> Optional[str]:
-        """Safely resolves the on-disk PDF path for a `doc_id` or filename without path traversal."""
+        """Safely resolves the on-disk PDF path for a `doc_id` or filename, auto-generating a PDF for text-only docs."""
         doc = self.indexer.db.get_document_by_id(doc_id)
         if not doc:
             for d in self.indexer.db.list_documents():
@@ -94,6 +178,10 @@ class LegalRAGService:
             candidate = os.path.abspath(os.path.join(self.pdf_dir, safe_name))
             if os.path.isfile(candidate):
                 return candidate
+            # Auto-generate a real navigable PDF for Law Notes / Supreme Court text chunks
+            generated = self._generate_virtual_pdf(doc)
+            if generated:
+                return generated
 
         safe_name = os.path.basename(doc_id)
         candidate = os.path.abspath(os.path.join(self.pdf_dir, safe_name))
@@ -135,6 +223,9 @@ class LegalRAGService:
             meta = doc.get("metadata", {})
             doc_id = doc.get("doc_id") or meta.get("doc_id")
             start_page = meta.get("start_page") or meta.get("page_number") or 1
+            sec_str = str(meta.get("Section") or "N/A")
+            snippet = doc.get("matched_child_snippet") or doc.get("text", "")[:320]
+            highlight_term = sec_str if sec_str != "N/A" else (meta.get("Topic") or "")
             citations.append({
                 "parent_id": doc.get("id"),
                 "doc_id": doc_id,
@@ -142,15 +233,17 @@ class LegalRAGService:
                 "file_name": meta.get("File_Name", "N/A"),
                 "chapter": meta.get("Chapter") or "N/A",
                 "topic": meta.get("Topic") or "",
-                "section": meta.get("Section") or "N/A",
+                "section": sec_str,
                 "page": start_page,
                 "end_page": meta.get("end_page") or start_page,
                 "court": meta.get("Court") or "N/A",
                 "year": meta.get("Year") or "N/A",
                 "score": doc.get("score"),
-                "snippet": doc.get("matched_child_snippet") or doc.get("text", "")[:320],
+                "snippet": snippet,
                 "text": doc.get("text", ""),
-                "pdf_url": doc.get("pdf_url") or (self.retriever.build_pdf_url(doc_id, start_page) if doc_id else ""),
+                "pdf_url": doc.get("pdf_url") or (
+                    self.retriever.build_pdf_url(doc_id, start_page, highlight=highlight_term) if doc_id else ""
+                ),
             })
         return citations
 
@@ -409,3 +502,127 @@ class LegalRAGService:
         if not session:
             return None
         return generate_legal_memo_markdown(session)
+
+    def export_session_memo_pdf(self, session_id: str) -> Optional[bytes]:
+        """Compiles the session's Legal Research Memorandum into an Official A4 PDF (Feature #6)."""
+        from contract_auditor import compile_markdown_memo_to_pdf_bytes
+
+        session = self.indexer.db.get_session(session_id)
+        if not session:
+            return None
+        memo_md = generate_legal_memo_markdown(session)
+        return compile_markdown_memo_to_pdf_bytes(memo_md, session_title=session.get("title", "Legal Consultation"))
+
+    def get_highlighted_pdf_bytes(
+        self,
+        pdf_path: str,
+        page_number: Optional[int] = None,
+        highlight_query: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """
+        Feature #2: Dynamically highlights the matched statutory section heading and clauses
+        in translucent yellow on the target PDF page using PyMuPDF (`fitz`).
+        """
+        if not highlight_query or not str(highlight_query).strip():
+            return None
+        try:
+            import fitz
+
+            term = str(highlight_query).strip()
+            doc = fitz.open(pdf_path)
+            total_pages = len(doc)
+            if total_pages == 0:
+                doc.close()
+                return None
+
+            # Target page (1-indexed -> 0-indexed) plus neighbor page in case section spans pages
+            target_idx = max(0, min(total_pages - 1, (int(page_number) - 1) if page_number else 0))
+            pages_to_scan = [target_idx]
+            if target_idx + 1 < total_pages:
+                pages_to_scan.append(target_idx + 1)
+
+            # Build candidate search phrases (e.g., "43." / "Section 43" / exact query words)
+            candidates = []
+            if re.match(r"^\d+[A-Za-z]?$", term):
+                candidates.extend([f"{term}.", f"Section {term}", f"SECTION {term}"])
+            else:
+                candidates.append(term)
+                words = [w for w in term.split() if len(w) >= 4]
+                if len(words) >= 2:
+                    candidates.append(" ".join(words[:4]))
+
+            hits_applied = 0
+            for p_idx in pages_to_scan:
+                page = doc[p_idx]
+                for cand in candidates:
+                    rects = page.search_for(cand)
+                    for r in rects[:8]:
+                        annot = page.add_highlight_annot(r)
+                        annot.set_colors(stroke=(1.0, 0.92, 0.23))
+                        annot.update()
+                        hits_applied += 1
+                    if hits_applied > 0:
+                        break
+
+            if hits_applied == 0:
+                doc.close()
+                return None
+
+            pdf_bytes = doc.tobytes()
+            doc.close()
+            return pdf_bytes
+        except Exception as exc:
+            print(f"PDF highlight warning ({exc}); serving original PDF.")
+            return None
+
+    def audit_contract(
+        self,
+        document_name: str,
+        raw_text: Optional[str] = None,
+        pdf_bytes: Optional[bytes] = None,
+        max_clauses: int = 8,
+    ) -> Dict[str, Any]:
+        """Feature #3: Runs the Contract & Document Statutory Risk Auditor."""
+        from contract_auditor import ContractRiskAuditor, SAMPLE_INDIAN_AGREEMENT_TEXT
+
+        auditor = ContractRiskAuditor(
+            retriever=self.retriever,
+            reranker=self.reranker,
+            llm_router=self.llm_router,
+        )
+        if pdf_bytes:
+            text_to_audit = auditor.extract_text_from_pdf_bytes(pdf_bytes)
+        elif raw_text and raw_text.strip():
+            text_to_audit = raw_text.strip()
+        else:
+            text_to_audit = SAMPLE_INDIAN_AGREEMENT_TEXT
+            document_name = document_name or "Sample Indian Employment & Non-Compete Agreement"
+
+        return auditor.audit_document(
+            document_name=document_name,
+            raw_text=text_to_audit,
+            max_clauses=max_clauses,
+        )
+
+    def transcribe_audio(self, file_name: str, audio_bytes: bytes) -> Dict[str, Any]:
+        """
+        Feature #7: Transcribes spoken Hindi, Hinglish, or English legal queries
+        using Groq's `whisper-large-v3-turbo` speech-to-text model.
+        """
+        groq_client = self.llm_router._get_groq_client()
+        if not groq_client:
+            raise RuntimeError("GROQ_API_KEY is not configured for voice transcription.")
+
+        safe_fn = file_name if file_name and "." in file_name else "voice_query.wav"
+        transcription = groq_client.audio.transcriptions.create(
+            file=(safe_fn, audio_bytes),
+            model="whisper-large-v3-turbo",
+            prompt="Indian legal consultation query in English, Hindi, or Hinglish regarding IPC, BNS, IT Act, Arbitration, Contract Act, Supreme Court, Section, Dhara.",
+            response_format="json",
+            temperature=0.0,
+        )
+        text = getattr(transcription, "text", None) or (
+            transcription.get("text") if isinstance(transcription, dict) else str(transcription)
+        )
+        return {"text": (text or "").strip(), "model": "whisper-large-v3-turbo"}
+

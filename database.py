@@ -358,17 +358,18 @@ class LegalDatabase:
                 h_norm = h["header_normalized"]
                 if not h_norm:
                     continue
+                h_tokens = h_norm.split()
                 h_score = 0.0
                 if norm_query == h_norm:
                     h_score = 0.98
-                elif len(norm_query) >= 4 and norm_query in h_norm:
+                elif len(norm_query) >= 6 and norm_query in h_norm:
                     h_score = 0.90
-                elif len(h_norm) >= 5 and h_norm in norm_query:
+                elif len(h_norm) >= 15 and len(h_tokens) >= 2 and h_norm in norm_query:
                     h_score = 0.85
                 else:
-                    h_tokens = set(h_norm.split())
-                    if query_token_set and h_tokens:
-                        overlap = len(query_token_set & h_tokens) / len(query_token_set)
+                    h_token_set = set(h_tokens)
+                    if query_token_set and h_token_set:
+                        overlap = len(query_token_set & h_token_set) / len(query_token_set)
                         # Reward when all query tokens appear inside the header
                         if overlap >= 0.65:
                             h_score = round(0.60 + 0.30 * overlap, 3)

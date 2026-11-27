@@ -47,6 +47,8 @@ class Generator:
         matched_docs: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, str]]:
         """Constructs strict zero-hallucination system + user messages."""
+        from query_condenser import DEVANAGARI_PATTERN, is_hindi_or_hinglish
+
         doc_hint = ""
         if matched_docs:
             doc_lines = [
@@ -55,6 +57,19 @@ class Generator:
             ]
             doc_hint = "\nMatched Database PDFs:\n" + "\n".join(doc_lines) + "\n"
 
+        lang_instruction = ""
+        if DEVANAGARI_PATTERN.search(user_query or ""):
+            lang_instruction = (
+                " The user asked in Hindi (Devanagari). Provide a clear, authoritative answer in Hindi "
+                "followed by a concise English statutory summary, and ALWAYS write section citations using "
+                "the exact English word 'Section <number>' (e.g., Section 43, Section 34) so automated citation verification succeeds."
+            )
+        elif is_hindi_or_hinglish(user_query or ""):
+            lang_instruction = (
+                " The user asked in Hinglish. Provide a clear, authoritative answer in simple English (with a brief Hinglish/Hindi takeaway if helpful), "
+                "and ALWAYS write section citations using the exact English format 'Section <number>' (e.g., Section 43)."
+            )
+
         system_prompt = (
             "You are an authoritative Indian Legal Assistant. Answer the user's question "
             "using ONLY the provided legal context below. "
@@ -62,6 +77,7 @@ class Generator:
             "'I cannot answer this based on the provided legal text.' Do not invent outside statutes or penalties. "
             "For every legal claim, cite the exact Act/Document name, Section or Page number using the format: "
             "[Citation: <file_name>, Page <page_number>, Section <section>]."
+            f"{lang_instruction}"
             f"{doc_hint}"
         )
 

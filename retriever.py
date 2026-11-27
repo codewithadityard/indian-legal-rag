@@ -44,11 +44,25 @@ class HybridRetriever:
     # -----------------------------------------------------------------
     # DIRECT DOCUMENT / HEADER RESOLUTION & AUTO HARD FILTERING
     # -----------------------------------------------------------------
-    def build_pdf_url(self, doc_id: str, page_number: Optional[Union[int, str]] = 1) -> str:
-        """Generates the FastAPI PDF deep-link URL jumping straight to `#page=N`."""
+    def build_pdf_url(
+        self,
+        doc_id: str,
+        page_number: Optional[Union[int, str]] = 1,
+        highlight: Optional[str] = None,
+    ) -> str:
+        """Generates the FastAPI PDF deep-link URL jumping straight to `#page=N` with optional yellow highlight."""
+        import urllib.parse
+
         page_str = str(page_number or 1).strip()
-        anchor = f"#page={page_str}" if page_str.isdigit() and int(page_str) >= 1 else ""
-        return f"/api/documents/{doc_id}/pdf{anchor}"
+        is_valid_pg = page_str.isdigit() and int(page_str) >= 1
+        anchor = f"#page={page_str}" if is_valid_pg else ""
+        params = {}
+        if highlight and str(highlight).strip() and str(highlight).strip().lower() not in {"n/a", "none", "general"}:
+            params["highlight"] = str(highlight).strip()[:80]
+            if is_valid_pg:
+                params["page"] = page_str
+        q_str = f"?{urllib.parse.urlencode(params)}" if params else ""
+        return f"/api/documents/{doc_id}/pdf{q_str}{anchor}"
 
     def resolve_document_or_header(
         self,
@@ -103,14 +117,13 @@ class HybridRetriever:
         so both Qdrant (`MatchAny`) and BM25 apply identical deterministic hard filters.
         Returns `None` only when NO document-level filters are active.
         """
-        has_doc_facets = any([
+        has_specific_doc_facets = any([
             bool(doc_ids),
-            source_filter and source_filter != "all",
             bool(act_filter),
             bool(court_filter),
             bool(year_filter),
         ])
-        if not has_doc_facets:
+        if not has_specific_doc_facets:
             return None
 
         candidate_docs = self.indexer.db.list_documents(

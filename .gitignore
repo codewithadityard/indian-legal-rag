@@ -13,8 +13,10 @@ law books/
 
 # Python Virtual Environments & Cache
 legal_rag/
+legal_rag_env/
 .venv/
 venv/
+static
 __pycache__/
 *.pyc
 *.pyo

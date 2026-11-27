@@ -20,7 +20,7 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Custom Dark Mode styling for cards, citations, and controls
+# Custom Dark Mode styling for cards, citations, legal reader, and controls
 st.markdown("""
 <style>
 /* Streamlit Dark Mode Tuning */
@@ -30,14 +30,14 @@ div[data-testid="stSegmentedControl"] {
 }
 .legal-card-dark {
     border-left: 4px solid #4285f4;
-    background-color: #161b22;
+    background: linear-gradient(135deg, #161b22 0%, #12171f 100%);
     border-top: 1px solid #30363d;
     border-right: 1px solid #30363d;
     border-bottom: 1px solid #30363d;
-    padding: 14px 16px;
-    margin: 10px 0;
-    border-radius: 0 8px 8px 0;
-    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+    padding: 15px 18px;
+    margin: 10px 0 6px 0;
+    border-radius: 0 10px 10px 0;
+    box-shadow: 0 4px 12px rgba(0,0,0,0.35);
 }
 .direct-match-card {
     border-left: 4px solid #34a853;
@@ -57,7 +57,7 @@ div[data-testid="stSegmentedControl"] {
     color: #8ab4f8 !important;
     text-decoration: none !important;
     font-weight: 600;
-    font-size: 0.88rem;
+    font-size: 0.86rem;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -68,6 +68,46 @@ div[data-testid="stSegmentedControl"] {
     border-color: #a8c7fa;
     color: #ffffff !important;
 }
+.statutory-reader-box {
+    background-color: #0d1117;
+    border: 1px solid #262c36;
+    border-left: 3px solid #8ab4f8;
+    border-radius: 8px;
+    padding: 16px 20px;
+    margin: 8px 0 12px 0;
+    color: #e6edf3;
+    font-family: "Georgia", "Cambria", "Times New Roman", serif;
+    font-size: 0.96rem;
+    line-height: 1.72;
+    max-height: 440px;
+    overflow-y: auto;
+}
+.statutory-reader-header {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 0.80rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #8ab4f8;
+    background-color: #161f2e;
+    border: 1px solid #2b3a52;
+    padding: 5px 10px;
+    border-radius: 5px;
+    margin-bottom: 12px;
+    display: inline-block;
+}
+.statutory-clause {
+    margin-top: 8px;
+    padding-left: 14px;
+    border-left: 2px solid #30363d;
+}
+.statutory-proviso {
+    margin-top: 10px;
+    padding: 8px 12px;
+    background-color: #161d14;
+    border-left: 3px solid #81c995;
+    border-radius: 0 6px 6px 0;
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -75,18 +115,88 @@ div[data-testid="stSegmentedControl"] {
 api = LegalRAGClient()
 
 # -------------------------------------------------------------------
-# 2. HELPER FUNCTIONS: ABSOLUTE PDF DEEP-LINKS & EMBEDDED VIEWER
+# 2. HELPER FUNCTIONS: ABSOLUTE PDF DEEP-LINKS, READER & VIEWER
 # -------------------------------------------------------------------
-def get_pdf_deep_link(doc_id_or_file: str, page_number: Any = 1) -> str:
-    """Generates direct browser URL jumping straight to `#page=N` via backend (port 8000)."""
+import html as _html
+import re as _re
+
+def clean_and_format_legal_text(raw_text: str) -> str:
+    """
+    Cleans noisy publisher watermarks (e.g., JAY KAY INFOTECH / Mob numbers) and formats
+    statutory sub-clauses (1), (a), Provisos, and Explanations into a clean Legal Reader card.
+    """
+    if not raw_text:
+        return '<div class="statutory-reader-box"><i>No text available.</i></div>'
+
+    text = raw_text.strip()
+    # Strip noisy repetitive publisher watermarks present in some law_Notes_local chunks
+    text = _re.sub(
+        r"(?:\(e-Publishers\s*&\s*Software\s*Service\s*Provider\)|\[Mob:-[^\]]+\]|www\.jaykayinfotech\.com|JAY\s*KAY\s*INFOTECH|\[A\s*MICRO\s*SCALE\s*UNIT\s*OF\s*J&K\]|Page\s+\d+\s+Page\s+\d+)+",
+        " ",
+        text,
+        flags=_re.IGNORECASE,
+    )
+    text = _re.sub(r"[ \t]{2,}", " ", text).strip()
+
+    header_badge = ""
+    if text.startswith("[") and "]" in text[:220]:
+        end_idx = text.find("]")
+        header_content = _html.escape(text[1:end_idx].strip())
+        header_badge = f'<div class="statutory-reader-header">📜 {header_content}</div><br/>'
+        text = text[end_idx + 1:].strip()
+
+    # Insert clean line breaks before numbered sub-sections (1), (2), clauses (a), (b), Provisos, Explanations
+    text = _re.sub(r"\s+(?=\((?:\d+|[a-z]{1,2}|[ivx]+)\)\s+[A-Za-z])", "\n", text)
+    text = _re.sub(r"\s+(?=(?:Provided\s+that|Provided\s+further|Explanation\b|Illustration\b))", "\n", text)
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    formatted_parts: List[str] = []
+
+    for ln in lines:
+        esc = _html.escape(ln)
+        # Highlight leading clause markers or Proviso / Explanation keywords
+        if _re.match(r"^(?:Provided\s+that|Provided\s+further|Explanation\b|Illustration\b)", ln):
+            esc = _re.sub(
+                r"^(Provided\s+further\s+that|Provided\s+that|Explanation\s*[\dIVX]*\.?\s*(?:—|--|-|:)?|Illustration\s*[\dIVX]*\.?)",
+                r"<b style='color:#81c995;'>\1</b>",
+                esc,
+            )
+            formatted_parts.append(f'<div class="statutory-proviso">{esc}</div>')
+        elif _re.match(r"^\((?:\d+|[a-z]{1,2}|[ivx]+)\)\s+", ln):
+            esc = _re.sub(
+                r"^(\((?:\d+|[a-z]{1,2}|[ivx]+)\))",
+                r"<b style='color:#8ab4f8;'>\1</b>",
+                esc,
+            )
+            formatted_parts.append(f'<div class="statutory-clause">{esc}</div>')
+        else:
+            esc = _re.sub(r"^(\d+[A-Z]?\.\s+)", r"<b style='color:#f28b82;'>\1</b>", esc)
+            formatted_parts.append(f'<div style="margin-top:6px;">{esc}</div>')
+
+    body_html = "".join(formatted_parts)
+    return f'<div class="statutory-reader-box">{header_badge}{body_html}</div>'
+
+
+def get_source_type_badge(file_name: str) -> str:
+    """Returns a visual pill badge indicating whether a document is a Central Bare Act PDF, Law Note, or SC Judgment."""
+    fn = str(file_name or "")
+    if fn.startswith("SC_Case_"):
+        return '<span style="background-color:#2d1f3d;color:#d7aefb;border:1px solid #7e57c2;padding:2px 8px;border-radius:10px;font-size:0.74rem;font-weight:600;">⚖️ Supreme Court Precedent</span>'
+    if fn.startswith("LawNotes_"):
+        return '<span style="background-color:#1c2b3d;color:#8ab4f8;border:1px solid #3b6ea5;padding:2px 8px;border-radius:10px;font-size:0.74rem;font-weight:600;">📘 Law Notes Compendium</span>'
+    return '<span style="background-color:#182e25;color:#81c995;border:1px solid #2e7d32;padding:2px 8px;border-radius:10px;font-size:0.74rem;font-weight:600;">🏛️ Central Bare Act PDF</span>'
+
+
+def get_pdf_deep_link(doc_id_or_file: str, page_number: Any = 1, highlight: Optional[str] = None) -> str:
+    """Generates direct browser URL jumping straight to `#page=N` via backend (port 8000) with optional yellow highlight."""
     if not doc_id_or_file or doc_id_or_file in ["N/A", "Unknown File", "None"]:
         return ""
-    return api.build_pdf_url(doc_id_or_file, page_number)
+    return api.build_pdf_url(doc_id_or_file, page_number, highlight=highlight)
 
 
-def render_embedded_pdf(doc_id_or_file: str, page_number: Any = 1, height: int = 500):
+def render_embedded_pdf(doc_id_or_file: str, page_number: Any = 1, height: int = 520, highlight: Optional[str] = None):
     """Renders an embedded PDF viewer directly in Streamlit via the FastAPI backend."""
-    pdf_url = get_pdf_deep_link(doc_id_or_file, page_number)
+    pdf_url = get_pdf_deep_link(doc_id_or_file, page_number, highlight=highlight)
     if not pdf_url:
         st.warning(f"Could not generate viewer link for '{doc_id_or_file}'")
         return
@@ -100,7 +210,7 @@ def render_embedded_pdf(doc_id_or_file: str, page_number: Any = 1, height: int =
 
 
 def render_citation_card(cite_idx: int, cite: Dict[str, Any], prefix: str = "cite"):
-    """Renders enterprise statutory citation card with direct clickable PDF deep-links."""
+    """Renders enterprise statutory citation card with friendly PDF deep-links and formatted Statutory Reader."""
     raw_act = cite.get("act") or cite.get("Act", "Central Act")
     act_display = get_friendly_act_name(raw_act)
     sec = cite.get("section") or cite.get("Section", "N/A")
@@ -111,50 +221,60 @@ def render_citation_card(cite_idx: int, cite: Dict[str, Any], prefix: str = "cit
     doc_id = cite.get("doc_id") or file_name
     text = cite.get("text") or cite.get("Text", "")
     score = cite.get("score")
-    pdf_url = cite.get("pdf_url") or get_pdf_deep_link(doc_id, page)
-    # Ensure PDF url is absolute (pointing to backend port 8000)
+
+    highlight_term = str(sec) if str(sec) not in {"N/A", "None", ""} else None
+    pdf_url = cite.get("pdf_url") or get_pdf_deep_link(doc_id, page, highlight=highlight_term)
     if pdf_url and pdf_url.startswith("/"):
         pdf_url = f"{BACKEND_URL}{pdf_url}"
 
+    source_badge = get_source_type_badge(file_name)
+
     pdf_link_html = ""
     if pdf_url:
-        clean_fn = os.path.basename(file_name) if file_name else "Source Document"
-        pdf_link_html = f"""
-        <div style="margin-top: 10px; margin-bottom: 4px;">
-            <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
-                📄 Open <u>{clean_fn}</u> at Page {page} ↗
-            </a>
-        </div>
-        """
+        short_title = act_display if len(act_display) <= 55 else act_display[:52] + "..."
+        pdf_link_html = (
+            f'<div style="margin-top: 10px; margin-bottom: 4px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">'
+            f'<a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+            f'📄 Open <u>{_html.escape(short_title)}</u> (Page {page}) ↗'
+            f'</a>'
+            f'{source_badge}'
+            f'</div>'
+        )
 
     score_badge = ""
     if score is not None:
         try:
-            score_badge = f'<span style="background-color: #1b382b; color: #81c995; border: 1px solid #2e7d32; padding: 3px 8px; border-radius: 12px; font-size: 0.78rem; font-weight: bold;">Re-rank Score: {float(score):.3f}</span>'
+            score_badge = f'<span style="background-color: #1b382b; color: #81c995; border: 1px solid #2e7d32; padding: 3px 9px; border-radius: 12px; font-size: 0.78rem; font-weight: bold;">Re-rank Score: {float(score):.3f}</span>'
         except Exception:
             pass
 
-    card_html = f"""
-    <div class="legal-card-dark">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-            <span style="font-weight: 700; font-size: 1.0rem; color: #8ab4f8;">🏛️ {act_display}</span>
-            {score_badge}
-        </div>
-        <div style="font-size: 0.85rem; color: #c4c7c5; margin-bottom: 6px;">
-            <b>Section:</b> <span style="color:#f28b82; font-weight:700;">{sec}</span> &nbsp;|&nbsp; 
-            <b>Physical PDF Page:</b> <b style="color: #e8eaed;">{page}</b> &nbsp;|&nbsp; 
-            <b>Court:</b> {court} &nbsp;|&nbsp; 
-            <b>Year:</b> {year}
-        </div>
-        {pdf_link_html}
-    </div>
-    """
+    card_html = (
+        f'<div class="legal-card-dark">'
+        f'<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap:wrap; gap:6px;">'
+        f'<span style="font-weight: 700; font-size: 1.02rem; color: #8ab4f8;">🏛️ {_html.escape(act_display)}</span>'
+        f'{score_badge}'
+        f'</div>'
+        f'<div style="font-size: 0.85rem; color: #c4c7c5; margin-bottom: 6px;">'
+        f'<b>Section:</b> <span style="color:#f28b82; font-weight:700;">{_html.escape(str(sec))}</span> &nbsp;|&nbsp; '
+        f'<b>Page:</b> <b style="color: #e8eaed;">{_html.escape(str(page))}</b> &nbsp;|&nbsp; '
+        f'<b>Authority:</b> {_html.escape(str(court))} &nbsp;|&nbsp; '
+        f'<b>Year:</b> {_html.escape(str(year))}'
+        f'</div>'
+        f'{pdf_link_html}'
+        f'</div>'
+    )
     st.markdown(card_html, unsafe_allow_html=True)
-    with st.expander(f"📜 View Full Statutory Chunk ({act_display} - Section {sec})"):
-        st.markdown(f"```text\n{text}\n```")
-        c_key = f"emb_pdf_{prefix}_{cite_idx}_{doc_id}_{page}"
-        if doc_id and st.checkbox(f"Show Embedded PDF at Page {page}", key=c_key):
-            render_embedded_pdf(doc_id, page)
+
+    col_exp, col_pdf_toggle = st.columns([3.2, 1.2])
+    c_key = f"emb_pdf_{prefix}_{cite_idx}_{doc_id}_{page}"
+    with col_pdf_toggle:
+        show_inline_pdf = st.toggle(f"👁️ Inline PDF (p.{page})", key=c_key) if doc_id else False
+    with col_exp:
+        with st.expander(f"📜 Read Formatted Statutory Provision ({act_display[:45]} — Sec. {sec})"):
+            st.markdown(clean_and_format_legal_text(text), unsafe_allow_html=True)
+
+    if show_inline_pdf:
+        render_embedded_pdf(doc_id, page, highlight=highlight_term)
 
 
 def render_self_rag_badge(self_rag: Dict[str, Any]):
@@ -276,6 +396,7 @@ if "current_page" not in st.session_state:
 # -------------------------------------------------------------------
 PAGES = [
     "💬 Legal Assistant",
+    "🛡️ Contract & Doc Auditor",
     "📚 Corpus Explorer",
     "📊 Benchmark & Evaluation"
 ]
@@ -369,7 +490,7 @@ if current_page == "💬 Legal Assistant":
             st.success("FastAPI Backend: Connected ⚡")
             llm_info = backend_health.get("llm", {})
             st.caption(f"**Primary LLM:** Groq `{llm_info.get('groq_model', 'llama-3.3-70b-versatile')}`")
-            st.caption("**Ollama Local Fallback:** `Disabled for now` 🔒")
+            st.caption("**Voice Engine:** Groq `whisper-large-v3-turbo` 🎙️")
         else:
             st.error("FastAPI Backend: Disconnected ❌")
 
@@ -386,7 +507,7 @@ if current_page == "💬 Legal Assistant":
     active_session_data = api.get_session(st.session_state.active_session_id) or session_map.get(st.session_state.active_session_id, {})
     sess_title = active_session_data.get("title", "Consultation")
 
-    # Add Legal Research Memo Export Widget in Sidebar now that active_session_data is loaded
+    # Add Legal Research Memo Export Widget (.PDF and .MD) in Sidebar now that active_session_data is loaded
     with st.sidebar:
         st.markdown("---")
         st.subheader("📥 Legal Memo Export")
@@ -396,28 +517,49 @@ if current_page == "💬 Legal Assistant":
             if backend_online
             else None
         ) or generate_legal_memo_markdown(active_session_data)
+
+        import importlib
+        import contract_auditor
+        importlib.reload(contract_auditor)
+        memo_pdf_bytes = contract_auditor.compile_markdown_memo_to_pdf_bytes(memo_markdown, session_title=sess_title)
+
+        safe_memo_pdf = f"Legal_Memo_{st.session_state.active_session_id}.pdf"
+        st.download_button(
+            label="📄 Download Official PDF Legal Memo (.pdf)",
+            data=memo_pdf_bytes,
+            file_name=safe_memo_pdf,
+            mime="application/pdf",
+            use_container_width=True,
+            type="primary",
+        )
         safe_memo_filename = f"Legal_Memo_{st.session_state.active_session_id}.md"
         st.download_button(
-            label="📥 Export Legal Research Memo (.md)",
+            label="📥 Export Markdown Legal Memo (.md)",
             data=memo_markdown.encode("utf-8"),
             file_name=safe_memo_filename,
             mime="text/markdown",
             use_container_width=True,
-            type="primary",
         )
         with st.expander("👁️ Preview Legal Memo"):
             st.markdown(memo_markdown)
 
     st.title("⚖️ Indian Legal RAG Assistant")
-    st.caption(f"Active Session: **{sess_title}** | Self-RAG Reflection: Active 🧠 | Backend: FastAPI SSE ⚡")
+    st.caption(f"Active Session: **{sess_title}** | Self-RAG Reflection: Active 🧠 | Yellow PDF Highlighting: Active 🖍️ | Multilingual & Voice: Active 🎙️")
 
     # Render Historical Messages
     messages = active_session_data.get("messages", [])
     for m_idx, msg in enumerate(messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
-            if msg.get("matched_docs"):
+            is_direct_pdf_turn = (
+                msg.get("self_rag", {}).get("retrieve_token") == "[Retrieve: Direct_PDF]"
+                or not msg.get("citations")
+            )
+            if is_direct_pdf_turn and msg.get("matched_docs"):
                 for ddoc in msg["matched_docs"]:
+                    fn = ddoc.get("file_name", "")
+                    if not str(fn).lower().endswith(".pdf"):
+                        continue
                     p_url = ddoc.get("pdf_url") or get_pdf_deep_link(ddoc.get("doc_id", ""), ddoc.get("matched_page", 1))
                     if p_url and p_url.startswith("/"):
                         p_url = f"{BACKEND_URL}{p_url}"
@@ -447,7 +589,169 @@ if current_page == "💬 Legal Assistant":
             if st.button("💍 **Mutual Consent Divorce (SMA 1954)**\n\nWhat are the legal conditions for divorce by mutual consent under Section 28?", key="sug_sma28", use_container_width=True):
                 clicked_suggestion = "What are the statutory requirements and procedure for divorce by mutual consent under Section 28 of the Special Marriage Act?"
 
-    chat_input_val = st.chat_input("Ask a legal question or search document/header (e.g., 'What is Section 43?', 'Mh-02 online src')...")
+    # 🎙️ Feature #7: True ChatGPT-Style Inline Microphone Injected Directly Inside stChatInput
+    import streamlit.components.v1 as components
+
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            const parentDoc = window.parent.document;
+            const BACKEND = "{BACKEND_URL}";
+
+            function mountChatGptMic() {{
+                const chatInputContainer = parentDoc.querySelector('div[data-testid="stChatInput"]');
+                if (!chatInputContainer) return;
+
+                const submitBtn = chatInputContainer.querySelector('button[data-testid="stChatInputSubmitButton"]')
+                    || chatInputContainer.querySelector('button');
+                const textarea = chatInputContainer.querySelector('textarea');
+                if (!submitBtn || !textarea) return;
+
+                if (chatInputContainer.querySelector('#chatgpt-inline-mic-btn')) return;
+
+                const btnParent = submitBtn.parentElement;
+                btnParent.style.display = 'flex';
+                btnParent.style.alignItems = 'center';
+                btnParent.style.gap = '6px';
+
+                // Create the ChatGPT-style inline microphone icon button
+                const micBtn = parentDoc.createElement('button');
+                micBtn.id = 'chatgpt-inline-mic-btn';
+                micBtn.type = 'button';
+                micBtn.title = 'Dictate legal question in English, Hindi, or Hinglish (Groq Whisper)';
+                micBtn.style.cssText = `
+                    background: transparent;
+                    border: none;
+                    color: #9aa0a6;
+                    width: 34px;
+                    height: 34px;
+                    border-radius: 50%;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    cursor: pointer;
+                    transition: all 0.18s ease;
+                    padding: 0;
+                    margin-right: 2px;
+                `;
+
+                const micSvg = `
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                        <line x1="12" x2="12" y1="19" y2="22"></line>
+                    </svg>
+                `;
+                const stopSvg = `
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ff5252" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="6" y="6" width="12" height="12" rx="2" fill="#ff5252"></rect>
+                    </svg>
+                `;
+                const spinnerSvg = `
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#8ab4f8" stroke-width="2.2" stroke-linecap="round">
+                        <path d="M21 12a9 9 0 1 1-6.219-8.56"></path>
+                    </svg>
+                `;
+
+                micBtn.innerHTML = micSvg;
+
+                micBtn.addEventListener('mouseenter', () => {{
+                    if (!micBtn.dataset.recording) {{
+                        micBtn.style.backgroundColor = 'rgba(255, 255, 255, 0.08)';
+                        micBtn.style.color = '#e8eaed';
+                    }}
+                }});
+                micBtn.addEventListener('mouseleave', () => {{
+                    if (!micBtn.dataset.recording) {{
+                        micBtn.style.backgroundColor = 'transparent';
+                        micBtn.style.color = '#9aa0a6';
+                    }}
+                }});
+
+                let mediaRecorder = null;
+                let audioChunks = [];
+
+                function setNativeTextareaValue(el, value) {{
+                    const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
+                    setter.call(el, value);
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }}
+
+                micBtn.addEventListener('click', async (e) => {{
+                    e.preventDefault();
+                    e.stopPropagation();
+
+                    // If currently recording -> stop and transcribe
+                    if (mediaRecorder && mediaRecorder.state === 'recording') {{
+                        mediaRecorder.stop();
+                        return;
+                    }}
+
+                    try {{
+                        const stream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+                        audioChunks = [];
+                        mediaRecorder = new MediaRecorder(stream);
+
+                        mediaRecorder.ondataavailable = (ev) => {{
+                            if (ev.data && ev.data.size > 0) audioChunks.push(ev.data);
+                        }};
+
+                        mediaRecorder.onstop = async () => {{
+                            stream.getTracks().forEach(t => t.stop());
+                            delete micBtn.dataset.recording;
+                            micBtn.innerHTML = spinnerSvg;
+                            micBtn.style.backgroundColor = 'rgba(66, 133, 244, 0.18)';
+                            const origPlaceholder = textarea.placeholder;
+                            textarea.placeholder = '🎙️ Transcribing voice via Groq Whisper...';
+
+                            try {{
+                                const blob = new Blob(audioChunks, {{ type: 'audio/webm' }});
+                                const formData = new FormData();
+                                formData.append('file', blob, 'voice_query.webm');
+
+                                const resp = await fetch(BACKEND + '/api/chat/transcribe', {{
+                                    method: 'POST',
+                                    body: formData
+                                }});
+                                const data = await resp.json();
+                                if (data && data.text) {{
+                                    setNativeTextareaValue(textarea, data.text);
+                                    textarea.focus();
+                                }}
+                            }} catch (err) {{
+                                console.error('Voice transcription error:', err);
+                            }} finally {{
+                                textarea.placeholder = origPlaceholder;
+                                micBtn.innerHTML = micSvg;
+                                micBtn.style.backgroundColor = 'transparent';
+                                micBtn.style.color = '#9aa0a6';
+                            }}
+                        }};
+
+                        mediaRecorder.start();
+                        micBtn.dataset.recording = 'true';
+                        micBtn.innerHTML = stopSvg;
+                        micBtn.style.backgroundColor = 'rgba(255, 82, 82, 0.18)';
+                        textarea.placeholder = '🔴 Recording... Click the red square icon to finish speaking';
+                    }} catch (err) {{
+                        alert('Microphone permission is required for voice input: ' + err.message);
+                    }}
+                }});
+
+                btnParent.insertBefore(micBtn, submitBtn);
+            }}
+
+            mountChatGptMic();
+            setInterval(mountChatGptMic, 600);
+        }})();
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
+
+    chat_input_val = st.chat_input("Ask in English, Hindi, or Hinglish (e.g., 'What is Section 43?', 'Mera laptop hack ho gaya, kaunsa section lagega?')...")
     user_query = chat_input_val or clicked_suggestion
 
     if user_query:
@@ -467,18 +771,29 @@ if current_page == "💬 Legal Assistant":
 
                 def handle_metadata(meta: Dict[str, Any]):
                     collected_meta.update(meta)
+                    condensed_q = meta.get("condensed_query")
                     matched_docs = meta.get("matched_docs", [])
-                    if matched_docs:
+                    is_direct_mode = (
+                        meta.get("mode") == "direct_document_lookup"
+                        or meta.get("self_rag", {}).get("retrieve_token") == "[Retrieve: Direct_PDF]"
+                        or not meta.get("citations")
+                    )
+                    if condensed_q or (is_direct_mode and matched_docs):
                         with direct_matches_box.container():
-                            for dmatch in matched_docs:
-                                fn = dmatch.get("file_name", "")
-                                pg = dmatch.get("matched_page", 1)
-                                act_title = dmatch.get("display_name", fn)
-                                doc_id = dmatch.get("doc_id", "")
-                                p_url = dmatch.get("pdf_url") or get_pdf_deep_link(doc_id, pg)
-                                if p_url and p_url.startswith("/"):
-                                    p_url = f"{BACKEND_URL}{p_url}"
-                                st.info(f"🎯 **Direct Document Found:** **{act_title}** (Page: **{pg}**)\n\n[📄 Open `{fn}` at Page {pg} ↗]({p_url})")
+                            if condensed_q:
+                                st.caption(f"🌐 **Translated / Standalone Statutory Search Query:** `{condensed_q}`")
+                            if is_direct_mode and matched_docs:
+                                for dmatch in matched_docs:
+                                    fn = dmatch.get("file_name", "")
+                                    if not str(fn).lower().endswith(".pdf"):
+                                        continue
+                                    pg = dmatch.get("matched_page", 1)
+                                    act_title = dmatch.get("display_name", fn)
+                                    doc_id = dmatch.get("doc_id", "")
+                                    p_url = dmatch.get("pdf_url") or get_pdf_deep_link(doc_id, pg)
+                                    if p_url and p_url.startswith("/"):
+                                        p_url = f"{BACKEND_URL}{p_url}"
+                                    st.info(f"🎯 **Direct Document Found:** **{act_title}** (Page: **{pg}**)\n\n[📄 Open `{fn}` at Page {pg} ↗]({p_url})")
 
                 def handle_done(done: Dict[str, Any]):
                     collected_done.update(done)
@@ -522,34 +837,233 @@ if current_page == "💬 Legal Assistant":
 
 
 # ===================================================================
-# PAGE 2: 📚 CORPUS EXPLORER & LEGAL GAZETTE
+# PAGE 2: 🛡️ CONTRACT & LEGAL DOCUMENT STATUTORY RISK AUDITOR
+# ===================================================================
+elif current_page == "🛡️ Contract & Doc Auditor":
+    import importlib
+    import contract_auditor
+    importlib.reload(contract_auditor)
+    from contract_auditor import SAMPLE_INDIAN_AGREEMENT_TEXT, compile_contract_audit_to_pdf_bytes
+
+    st.title("🛡️ Indian Contract & Document Statutory Risk Auditor")
+    st.caption(
+        "Upload any Contract, Employment Agreement, Lease, NDA, or Legal Notice PDF — "
+        "every clause is cross-examined against your indexed Central Bare Acts (Contract Act 1872, Arbitration Act 1996, IT Act 2000, Consumer Act 2019) "
+        "with Yellow-Highlighted PDF Proof & Official PDF Audit Report export."
+    )
+
+    aud_col1, aud_col2 = st.columns([1.3, 1.7])
+    with aud_col1:
+        st.markdown("#### 1️⃣ Select Input Source")
+        input_mode = st.radio(
+            "Choose Document Source:",
+            options=["📄 Upload Contract / Agreement PDF", "🧪 Load Sample Indian Employment Agreement (1-Click Demo)", "✍️ Paste Custom Contract Text"],
+            key="contract_audit_mode",
+        )
+        max_clauses_slider = st.slider("Max Clauses to Audit", min_value=3, max_value=12, value=6)
+
+    uploaded_contract_pdf = None
+    contract_text_input = ""
+    contract_doc_name = "Indian_Agreement.pdf"
+
+    with aud_col2:
+        st.markdown("#### 2️⃣ Document Preview & Controls")
+        if input_mode == "📄 Upload Contract / Agreement PDF":
+            uploaded_contract_pdf = st.file_uploader(
+                "Upload Contract or Legal Notice (.pdf) — analyzed in-memory without altering your legal database:",
+                type=["pdf"],
+                key="contract_auditor_pdf_upload",
+            )
+            if uploaded_contract_pdf is not None:
+                contract_doc_name = uploaded_contract_pdf.name
+                st.info(f"📄 Ready to audit **{uploaded_contract_pdf.name}** ({len(uploaded_contract_pdf.getvalue()) / 1024:.1f} KB)")
+        elif input_mode == "🧪 Load Sample Indian Employment Agreement (1-Click Demo)":
+            contract_doc_name = "Sample_Employment_And_NonCompete_Agreement.pdf"
+            contract_text_input = st.text_area(
+                "Sample Agreement Clauses (Editable — includes Non-Compete, Court Waiver, Rs. 25L Penalty Bond, Unilateral Arbitrator, Data Breach Waiver):",
+                value=SAMPLE_INDIAN_AGREEMENT_TEXT,
+                height=240,
+                key="sample_contract_textarea",
+            )
+        else:
+            contract_doc_name = st.text_input("Agreement Title:", value="Custom_Commercial_Agreement.pdf")
+            contract_text_input = st.text_area(
+                "Paste Contract Clauses below:",
+                placeholder="Clause 1: ...\n\nClause 2: ...",
+                height=220,
+                key="custom_contract_textarea",
+            )
+
+        run_audit_clicked = st.button(
+            "🛡️ Run Statutory Risk & Compliance Audit",
+            type="primary",
+            use_container_width=True,
+        )
+
+    if run_audit_clicked:
+        if not backend_online:
+            st.error("FastAPI backend is offline. Please start `./start.sh`.")
+        elif input_mode == "📄 Upload Contract / Agreement PDF" and uploaded_contract_pdf is None:
+            st.warning("Please upload a PDF file first, or switch to the 1-Click Sample Agreement.")
+        elif input_mode != "📄 Upload Contract / Agreement PDF" and not contract_text_input.strip():
+            st.warning("Please provide contract clauses to audit.")
+        else:
+            with st.spinner("🔍 Extracting clauses, retrieving matching Indian Bare Act sections & running statutory compliance audit..."):
+                if input_mode == "📄 Upload Contract / Agreement PDF" and uploaded_contract_pdf is not None:
+                    audit_res = api.audit_contract_pdf(
+                        file_name=uploaded_contract_pdf.name,
+                        file_bytes=uploaded_contract_pdf.getvalue(),
+                        max_clauses=max_clauses_slider,
+                    )
+                else:
+                    audit_res = api.audit_contract_text(
+                        document_name=contract_doc_name,
+                        raw_text=contract_text_input,
+                        max_clauses=max_clauses_slider,
+                    )
+                if audit_res.get("error"):
+                    st.error(f"Audit failed: {audit_res['error']}")
+                else:
+                    st.session_state["last_contract_audit"] = audit_res
+
+    audit_data = st.session_state.get("last_contract_audit")
+    if audit_data:
+        st.markdown("---")
+        doc_title = audit_data.get("document_name", "Audited Contract")
+        risk_score = audit_data.get("overall_risk_score", 0)
+        risk_label = audit_data.get("risk_level", "Audited")
+        high_c = audit_data.get("high_risk_count", 0)
+        med_c = audit_data.get("medium_risk_count", 0)
+        low_c = audit_data.get("compliant_count", 0)
+        elapsed_s = audit_data.get("elapsed_seconds", 0.0)
+
+        head_c1, head_c2 = st.columns([2.4, 1.2])
+        with head_c1:
+            st.subheader(f"📊 Statutory Audit Report: {doc_title}")
+            st.caption(f"Audited {len(audit_data.get('audited_clauses', []))} clauses against Central Bare Acts in `{elapsed_s}s`")
+        with head_c2:
+            audit_pdf_bytes = compile_contract_audit_to_pdf_bytes(audit_data)
+            st.download_button(
+                label="📄 Download Official PDF Audit Report (.pdf)",
+                data=audit_pdf_bytes,
+                file_name=f"Statutory_Audit_{os.path.splitext(doc_title)[0]}.pdf",
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+            )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Overall Statutory Risk", f"{risk_score} / 100", risk_label)
+        m2.metric("🔴 High Risk (Void / Illegal)", f"{high_c} Clauses")
+        m3.metric("🟡 Medium Risk (One-Sided)", f"{med_c} Clauses")
+        m4.metric("🟢 Statutorily Compliant", f"{low_c} Clauses")
+
+        st.markdown("---")
+        for cl in audit_data.get("audited_clauses", []):
+            r_lvl = cl.get("risk_level", "COMPLIANT")
+            if r_lvl == "HIGH":
+                border_col = "#ea4335"
+                badge_html = '<span style="background:#3d1a1a;color:#f28b82;border:1px solid #ea4335;padding:3px 10px;border-radius:12px;font-size:0.78rem;font-weight:700;">🔴 HIGH RISK — STATUTORILY VOID / UNENFORCEABLE</span>'
+            elif r_lvl == "MEDIUM":
+                border_col = "#fbbc04"
+                badge_html = '<span style="background:#3d2e12;color:#fdd663;border:1px solid #f9ab00;padding:3px 10px;border-radius:12px;font-size:0.78rem;font-weight:700;">🟡 MEDIUM RISK — RESTRICTED / SUBJECT TO REASONABLE LIMITS</span>'
+            else:
+                border_col = "#34a853"
+                badge_html = '<span style="background:#1b382b;color:#81c995;border:1px solid #2e7d32;padding:3px 10px;border-radius:12px;font-size:0.78rem;font-weight:700;">🟢 COMPLIANT WITH INDIAN STATUTE</span>'
+
+            s_act = cl.get("statute_act", "Indian Contract Act, 1872")
+            s_sec = cl.get("statute_section", "General")
+            s_pg = cl.get("statute_page", 1)
+            s_doc_id = cl.get("statute_doc_id", "")
+            s_url = cl.get("statute_pdf_url") or get_pdf_deep_link(s_doc_id, s_pg, highlight=str(s_sec))
+            if s_url and s_url.startswith("/"):
+                s_url = f"{BACKEND_URL}{s_url}"
+
+            pdf_btn = (
+                f'<a href="{s_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+                f'🖍️ Open Highlighted <u>{_html.escape(s_act[:45])}</u> (Sec. {_html.escape(str(s_sec))}, Page {s_pg}) ↗</a>'
+                if s_url
+                else ""
+            )
+
+            raw_c_title = str(cl.get("clause_title", "")).strip()
+            clean_c_title = _re.sub(
+                r"^(?:Clause|Article|Section)\s+\d+[A-Za-z]?\s*[:.\-—]?\s*|^\d+\s*[:.)\-—]\s*",
+                "",
+                raw_c_title,
+                flags=_re.IGNORECASE,
+            ).rstrip(":").strip()
+            if clean_c_title.startswith("(") and clean_c_title.endswith(")"):
+                clean_c_title = clean_c_title[1:-1].strip()
+            display_c_title = clean_c_title or raw_c_title
+
+            st.markdown(
+                f'<div class="legal-card-dark" style="border-left: 4px solid {border_col};">'
+                f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">'
+                f'<span style="font-weight:700;font-size:1.04rem;color:#e8eaed;">📋 Clause {cl["clause_index"]}: {_html.escape(display_c_title)}</span>'
+                f'{badge_html}'
+                f'</div>'
+                f'<div style="font-size:0.90rem;color:#8ab4f8;font-weight:600;margin-bottom:8px;">'
+                f'⚖️ Finding: {_html.escape(cl.get("issue_summary", ""))}'
+                f'</div>'
+                f'<div style="background:#0d1117;border:1px solid #262c36;border-radius:6px;padding:10px 14px;margin-bottom:10px;font-size:0.88rem;color:#c9d1d9;">'
+                f'<b>Extracted Contract Clause (Page {cl.get("clause_page", 1)}):</b><br/><i>"{_html.escape(cl.get("clause_text", ""))}"</i>'
+                f'</div>'
+                f'<div style="font-size:0.90rem;color:#e6edf3;margin-bottom:10px;line-height:1.55;">'
+                f'<b>🏛️ Grounded Statutory Analysis ({_html.escape(s_act)} — Section {_html.escape(str(s_sec))}):</b><br/>'
+                f'{_html.escape(cl.get("legal_analysis", ""))}'
+                f'</div>'
+                f'<div style="background:#12241b;border-left:3px solid #81c995;padding:10px 14px;border-radius:0 6px 6px 0;margin-bottom:10px;font-size:0.88rem;color:#d1f2d9;">'
+                f'<b>✅ Suggested Legally Compliant Redline Replacement:</b><br/>{_html.escape(cl.get("suggested_redline", ""))}'
+                f'</div>'
+                f'<div style="margin-top:8px;">{pdf_btn}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+
+# ===================================================================
+# PAGE 3: 📚 CORPUS EXPLORER & LEGAL GAZETTE
 # ===================================================================
 elif current_page == "📚 Corpus Explorer":
 
     st.title("📚 Indian Legal Gazette & Corpus Explorer")
-    st.caption("Inspect Central Bare Acts, Supreme Court Precedents, Document Headers, and Granular Statutory Clauses")
+    st.caption("Inspect Central Bare Acts, Law Notes Compendium, Supreme Court Precedents, Document Headers, and Granular Statutory Clauses")
 
     corpus_stats = backend_health.get("corpus", {}) if backend_health else {}
     doc_data = api.list_documents() if backend_online else {"documents": []}
     all_docs = doc_data.get("documents", [])
 
-    # Separate physical Bare Acts from SC Precedents
-    bare_acts = [d for d in all_docs if d.get("has_pdf") or (d.get("file_name", "").lower().endswith(".pdf"))]
-    sc_cases = [d for d in all_docs if not (d.get("file_name", "").lower().endswith(".pdf"))]
+    # Strictly separate physical Bare Act PDFs (11), Law Notes Compendium Books (337), and Supreme Court Precedents (30)
+    bare_acts = [d for d in all_docs if str(d.get("file_name", "")).lower().endswith(".pdf")]
+    law_notes_books = [d for d in all_docs if str(d.get("file_name", "")).startswith("LawNotes_")]
+    sc_cases = [
+        d for d in all_docs
+        if d.get("doc_type") == "judgment"
+        or str(d.get("file_name", "")).startswith("SC_Case_")
+        or (
+            not str(d.get("file_name", "")).lower().endswith(".pdf")
+            and not str(d.get("file_name", "")).startswith("LawNotes_")
+        )
+    ]
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Parent Sections", corpus_stats.get("parent_chunks", "4,578"))
-    c2.metric("Granular Child Clauses", "17,282 Clauses")
-    c3.metric("Indexed Bare Act PDFs", f"{len(bare_acts)} Central Acts")
-    c4.metric("Supreme Court Cases", f"{len(sc_cases)} Precedents")
+    total_parents = corpus_stats.get("parent_chunks") or corpus_stats.get("total_parent_chunks") or 27929
+    total_children = corpus_stats.get("child_chunks") or 56706
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total Parent Sections", f"{int(total_parents):,}")
+    c2.metric("Granular Child Clauses", f"{int(total_children):,}")
+    c3.metric("Central Bare Act PDFs", f"{len(bare_acts)} Acts")
+    c4.metric("Law Notes Compendium", f"{len(law_notes_books)} Books")
+    c5.metric("Supreme Court Cases", f"{len(sc_cases)} Precedents")
 
     st.markdown("---")
 
     # --- DIRECT DOCUMENT & HEADER LOOKUP SEARCH BAR ---
     st.subheader("🎯 Direct Document Code & Header Lookup")
-    st.caption("Instantly locate Bare Act PDFs by filename, statutory code, or document header (e.g. 'Mh-02 online src', 'Arbitration', 'POCSO'):")
+    st.caption("Instantly locate Bare Act PDFs or Law Notes by title, statutory code, or document header (e.g. 'Information Technology', 'Arbitration', 'POCSO', 'Drugs and Cosmetics'):")
 
-    lookup_query = st.text_input("Enter Document Name, Header, or File Code:", placeholder="e.g. it_act_2000, Arbitration, Section 43, Mh-02 online src")
+    lookup_query = st.text_input("Enter Document Name, Header, or File Code:", placeholder="e.g. Information Technology, Arbitration, Section 43, Drugs and Cosmetics")
     if lookup_query:
         if backend_online:
             matched_resp = api.list_documents(q=lookup_query)
@@ -564,18 +1078,21 @@ elif current_page == "📚 Corpus Explorer":
                     match_txt = item.get("matched_header") or item.get("match_text", "")
                     raw_link = item.get("pdf_url") or get_pdf_deep_link(doc_id, pg)
                     pdf_link = f"{BACKEND_URL}{raw_link}" if raw_link.startswith("/") else raw_link
+                    s_badge = get_source_type_badge(fn)
 
-                    st.markdown(f"""
-                    <div class="direct-match-card">
-                        <div style="font-weight: bold; color: #81c995; font-size: 1.0rem;">🏛️ {title} (Page {pg})</div>
-                        <div style="font-size: 0.85rem; color: #c4c7c5; margin-top: 3px;">Matched Header / Reference: <i>"{match_txt}"</i></div>
-                        <div style="margin-top: 8px;">
-                            <a href="{pdf_link}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
-                                📄 Open <u>{fn}</u> at Page {pg} ↗
-                            </a>
-                        </div>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    st.markdown(
+                        f'<div class="direct-match-card">'
+                        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">'
+                        f'<span style="font-weight: bold; color: #81c995; font-size: 1.0rem;">🏛️ {_html.escape(title)} (Page {pg})</span>'
+                        f'{s_badge}'
+                        f'</div>'
+                        f'<div style="font-size: 0.85rem; color: #c4c7c5; margin-top: 4px;">Matched Header / Reference: <i>"{_html.escape(str(match_txt))}"</i></div>'
+                        f'<div style="margin-top: 8px;">'
+                        f'<a href="{pdf_link}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+                        f'📄 Open <u>{_html.escape(title[:55])}</u> (Page {pg}) ↗'
+                        f'</a></div></div>',
+                        unsafe_allow_html=True,
+                    )
             else:
                 st.warning(f"No direct document or header matches found for '{lookup_query}'.")
         else:
@@ -583,9 +1100,10 @@ elif current_page == "📚 Corpus Explorer":
 
     st.markdown("---")
 
-    # --- THREE DEDICATED TABS: BARE ACTS, SUPREME COURT PRECEDENTS, SCALE YOUR CORPUS ---
-    tab_acts, tab_cases, tab_scale = st.tabs([
+    # --- FOUR DEDICATED TABS: BARE ACTS, LAW NOTES COMPENDIUM, SUPREME COURT PRECEDENTS, SCALE YOUR CORPUS ---
+    tab_acts, tab_notes, tab_cases, tab_scale = st.tabs([
         f"📑 Central Bare Acts ({len(bare_acts)} PDFs)",
+        f"📘 Law Notes Compendium ({len(law_notes_books)} Books)",
         f"🏛️ Supreme Court Precedents ({len(sc_cases)} Judgments)",
         "🚀 Scale Your Corpus & Ingestion Guide"
     ])
@@ -600,54 +1118,33 @@ elif current_page == "📚 Corpus Explorer":
         col_grid1, col_grid2 = st.columns(2)
         half = len(bare_acts) // 2 + (1 if len(bare_acts) % 2 != 0 else 0)
 
-        with col_grid1:
-            for doc in bare_acts[:half]:
-                act_label = doc.get("display_name") or get_friendly_act_name(doc.get("act_name", ""))
-                fn = doc.get("file_name", "")
-                doc_id = doc.get("doc_id", "")
-                f_size = (doc.get("file_size_bytes") or 0) / 1024
-                raw_url = doc.get("pdf_url") or get_pdf_deep_link(doc_id, 1)
-                pdf_url = f"{BACKEND_URL}{raw_url}" if raw_url.startswith("/") else raw_url
-                st.markdown(f"""
-                <div style="border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-bottom: 10px; background-color: #161b22;">
-                    <div style="font-weight: 700; font-size: 0.98rem; color: #8ab4f8;">🏛️ {act_label}</div>
-                    <div style="font-size: 0.82rem; color: #8b949e; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
-                    <div style="margin-top: 8px;">
-                        <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
-                            📄 Open Full Bare Act PDF ↗
-                        </a>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
-
-        with col_grid2:
-            for doc in bare_acts[half:]:
-                act_label = doc.get("display_name") or get_friendly_act_name(doc.get("act_name", ""))
-                fn = doc.get("file_name", "")
-                doc_id = doc.get("doc_id", "")
-                f_size = (doc.get("file_size_bytes") or 0) / 1024
-                raw_url = doc.get("pdf_url") or get_pdf_deep_link(doc_id, 1)
-                pdf_url = f"{BACKEND_URL}{raw_url}" if raw_url.startswith("/") else raw_url
-                st.markdown(f"""
-                <div style="border: 1px solid #30363d; border-radius: 8px; padding: 12px; margin-bottom: 10px; background-color: #161b22;">
-                    <div style="font-weight: 700; font-size: 0.98rem; color: #8ab4f8;">🏛️ {act_label}</div>
-                    <div style="font-size: 0.82rem; color: #8b949e; margin-top: 3px;">Filename: <code>{fn}</code> ({f_size:.1f} KB)</div>
-                    <div style="margin-top: 8px;">
-                        <a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">
-                            📄 Open Full Bare Act PDF ↗
-                        </a>
-                    </div>
-                </div>
-                """, unsafe_allow_html=True)
+        for col_obj, subset in [(col_grid1, bare_acts[:half]), (col_grid2, bare_acts[half:])]:
+            with col_obj:
+                for doc in subset:
+                    act_label = doc.get("display_name") or get_friendly_act_name(doc.get("act_name", ""))
+                    fn = doc.get("file_name", "")
+                    doc_id = doc.get("doc_id", "")
+                    f_size = (doc.get("file_size_bytes") or 0) / 1024
+                    pg_cnt = doc.get("page_count") or "N/A"
+                    raw_url = doc.get("pdf_url") or get_pdf_deep_link(doc_id, 1)
+                    pdf_url = f"{BACKEND_URL}{raw_url}" if raw_url.startswith("/") else raw_url
+                    st.markdown(
+                        f'<div class="legal-card-dark">'
+                        f'<div style="display:flex;justify-content:space-between;align-items:center;">'
+                        f'<span style="font-weight: 700; font-size: 0.98rem; color: #8ab4f8;">🏛️ {_html.escape(act_label)}</span>'
+                        f'<span style="font-size:0.76rem;color:#81c995;background:#182e25;padding:2px 8px;border-radius:10px;border:1px solid #2e7d32;">{pg_cnt} Pages</span>'
+                        f'</div>'
+                        f'<div style="font-size: 0.80rem; color: #8b949e; margin-top: 4px;">Archive File: <code>{_html.escape(fn)}</code> ({f_size:.1f} KB)</div>'
+                        f'<div style="margin-top: 10px;">'
+                        f'<a href="{pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+                        f'📄 Open <u>{_html.escape(act_label[:48])}</u> PDF ↗'
+                        f'</a></div></div>',
+                        unsafe_allow_html=True,
+                    )
 
         st.markdown("---")
         st.subheader("🔍 Interactive Section & Clause Inspector")
-        st.markdown("""
-        **How this works:**
-        - Select any Bare Act from the dropdown.
-        - By default, it loads the opening sections.
-        - **To inspect ANY section across all pages** (e.g. Section 43, Section 34, Section 28, or keywords like *arbitration*), type into the filter bar below. It queries the entire SQLite database of 4,578 parent sections across all 400+ pages of the Act!
-        """)
+        st.caption("Select any Bare Act below and search by section number or keyword to read formatted provisions or preview the exact PDF page inline:")
 
         if bare_acts:
             doc_options = {d["doc_id"]: (d.get("display_name") or d.get("file_name")) for d in bare_acts}
@@ -685,20 +1182,98 @@ elif current_page == "📚 Corpus Explorer":
                         p_url = get_pdf_deep_link(selected_doc_id, pg)
                         sec_id = s.get("id") or f"{idx}_{sec_no}_{pg}"
 
-                        with st.expander(f"📖 Section {sec_no} (Page {pg}) - {topic if topic else chap}"):
+                        with st.expander(f"📖 Section {sec_no} (Page {pg}) — {topic if topic else chap}"):
                             st.markdown(f"**Chapter:** `{chap}` &nbsp;|&nbsp; **Physical PDF Page:** `{pg}` &nbsp;|&nbsp; [📄 Open in Browser at Page {pg} ↗]({p_url})")
-                            st.markdown(f"```text\n{txt}\n```")
-                            if st.checkbox(f"Show Embedded PDF at Page {pg}", key=f"preview_sec_{selected_doc_id}_{sec_id}_{idx}"):
+                            st.markdown(clean_and_format_legal_text(txt), unsafe_allow_html=True)
+                            if st.toggle(f"👁️ Show Embedded PDF at Page {pg}", key=f"preview_sec_{selected_doc_id}_{sec_id}_{idx}"):
                                 render_embedded_pdf(selected_doc_id, pg)
 
     # ===============================================================
-    # TAB 2: SUPREME COURT PRECEDENTS
+    # TAB 2: LAW NOTES COMPENDIUM (337 BOOKS / 40,500 CHUNKS)
+    # ===============================================================
+    with tab_notes:
+        st.subheader("📘 Law Notes Compendium (Central & State Statutory Rules, Manuals & Digests)")
+        st.caption(f"Explore all **{len(law_notes_books)} Legal Compendium Books** (`23,560` Parent Sections / `40,500` Child Chunks) merged from your 384-dim `law_Notes_local` collection:")
+
+        if law_notes_books:
+            notes_book_filter = st.text_input(
+                "🔍 Quick Filter Compendium Books by Subject or Title:",
+                placeholder="e.g. Central Laws, Land, Medical, Women, GST, Service, Criminal, Advocates",
+                key="notes_book_filter_kw",
+            )
+            filtered_books = law_notes_books
+            if notes_book_filter:
+                nf = notes_book_filter.lower().strip()
+                filtered_books = [
+                    b for b in law_notes_books
+                    if nf in (b.get("display_name", "") + " " + b.get("act_name", "")).lower()
+                ]
+
+            if not filtered_books:
+                st.warning(f"No Law Notes books matched '{notes_book_filter}'.")
+            else:
+                notes_options = {
+                    b["doc_id"]: f"{b.get('act_name') or b.get('display_name')} — ({b.get('page_count', 1)} provisions)"
+                    for b in filtered_books
+                }
+                notes_col1, notes_col2 = st.columns([1.6, 1.4])
+                with notes_col1:
+                    selected_note_doc_id = st.selectbox(
+                        f"📚 Select Compendium Book ({len(filtered_books)} available):",
+                        options=list(notes_options.keys()),
+                        format_func=lambda x: notes_options.get(x, x),
+                        key="tab_notes_select",
+                    )
+                with notes_col2:
+                    notes_sec_kw = st.text_input(
+                        "🔍 Search Rules / Sections inside Selected Book:",
+                        placeholder="e.g. licence, appeal, compensation, rule, section",
+                        key="tab_notes_sec_kw",
+                    )
+
+                if selected_note_doc_id:
+                    n_sections = api.get_document_sections(selected_note_doc_id, limit=40, q=notes_sec_kw).get("sections", [])
+                    selected_book_title = notes_options.get(selected_note_doc_id, "").split(" — ")[0]
+                    st.markdown(
+                        f'<div class="legal-card-dark" style="margin-bottom:14px;">'
+                        f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;">'
+                        f'<span style="font-weight:700;font-size:1.02rem;color:#8ab4f8;">📘 {_html.escape(selected_book_title)}</span>'
+                        f'<span style="font-size:0.78rem;color:#81c995;background:#182e25;padding:3px 10px;border-radius:10px;border:1px solid #2e7d32;">Showing {len(n_sections)} Matched Provisions</span>'
+                        f'</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                    for idx, ns in enumerate(n_sections):
+                        n_sec_no = ns.get("section", "N/A")
+                        n_pg = ns.get("start_page", 1)
+                        n_txt = ns.get("text", "")
+                        n_chap = ns.get("chapter") or selected_book_title
+                        n_topic = ns.get("topic") or f"Section {n_sec_no}"
+                        n_p_url = get_pdf_deep_link(selected_note_doc_id, n_pg)
+                        if n_p_url and n_p_url.startswith("/"):
+                            n_p_url = f"{BACKEND_URL}{n_p_url}"
+                        with st.expander(f"📖 {n_topic} — ({n_chap})"):
+                            st.markdown(
+                                f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">'
+                                f'<div style="font-size:0.86rem;color:#c4c7c5;">'
+                                f'<b>Act / Rule:</b> <code>{_html.escape(str(n_chap))}</code> &nbsp;|&nbsp; '
+                                f'<b>Section / Rule:</b> <code>{_html.escape(str(n_topic))}</code> &nbsp;|&nbsp; '
+                                f'<b>Page:</b> <code>{n_pg}</code>'
+                                f'</div>'
+                                f'<a href="{n_p_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+                                f'📄 Open Provision PDF (Page {n_pg}) ↗'
+                                f'</a></div>',
+                                unsafe_allow_html=True,
+                            )
+                            st.markdown(clean_and_format_legal_text(n_txt), unsafe_allow_html=True)
+
+    # ===============================================================
+    # TAB 3: SUPREME COURT PRECEDENTS
     # ===============================================================
     with tab_cases:
         st.subheader("🏛️ Landmark Supreme Court Judgments (Precedents)")
         st.caption("Browse indexed Supreme Court judgments loaded from the Hugging Face Indian Court Judgments dataset:")
 
-        case_filter = st.text_input("🔍 Filter Judgments by Title, Appeal No, or Year:", placeholder="e.g. 1949, Appeal, High Court", key="case_filter_kw")
+        case_filter = st.text_input("🔍 Filter Judgments by Title, Appeal No, or Year:", placeholder="e.g. 1950, Appeal, High Court", key="case_filter_kw")
         filtered_cases = sc_cases
         if case_filter:
             kf = case_filter.lower()
@@ -712,15 +1287,29 @@ elif current_page == "📚 Corpus Explorer":
             c_court = case.get("court", "Supreme Court of India")
             c_year = case.get("year", "N/A")
             c_size_kb = (case.get("file_size_bytes") or 0) / 1024
+            c_pdf_url = get_pdf_deep_link(c_doc_id, 1)
+            if c_pdf_url and c_pdf_url.startswith("/"):
+                c_pdf_url = f"{BACKEND_URL}{c_pdf_url}"
 
             with st.expander(f"⚖️ {c_title} ({c_year})"):
-                st.markdown(f"**Court:** `{c_court}` &nbsp;|&nbsp; **Decision Year:** `{c_year}` &nbsp;|&nbsp; **Text Size:** `{c_size_kb:.1f} KB` &nbsp;|&nbsp; **Type:** `Judicial Precedent`")
-                # Fetch parent ruling chunk
+                st.markdown(
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">'
+                    f'<div style="font-size:0.86rem;color:#c4c7c5;">'
+                    f'<b>Court:</b> <code>{_html.escape(str(c_court))}</code> &nbsp;|&nbsp; '
+                    f'<b>Decision Year:</b> <code>{_html.escape(str(c_year))}</code> &nbsp;|&nbsp; '
+                    f'<b>Text Size:</b> <code>{c_size_kb:.1f} KB</code> &nbsp;|&nbsp; '
+                    f'<b>Type:</b> <code>Judicial Precedent</code>'
+                    f'</div>'
+                    f'<a href="{c_pdf_url}" target="_blank" rel="noopener noreferrer" class="pdf-btn-link">'
+                    f'📄 Open Full Judgment PDF ↗'
+                    f'</a></div>',
+                    unsafe_allow_html=True,
+                )
                 case_chunks = api.get_document_sections(c_doc_id, limit=5).get("sections", [])
                 if case_chunks:
                     for ck_idx, ck in enumerate(case_chunks):
                         st.markdown(f"**Ruling Excerpt / Parent Holding #{ck_idx + 1}:**")
-                        st.markdown(f"```text\n{ck.get('text', '')}\n```")
+                        st.markdown(clean_and_format_legal_text(ck.get("text", "")), unsafe_allow_html=True)
                 else:
                     st.info("Full judgment text indexed in vector and lexical store.")
 

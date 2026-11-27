@@ -129,7 +129,7 @@ class HybridIndexer:
     # QDRANT COLLECTION & PAYLOAD INDEX MANAGEMENT
     # -----------------------------------------------------------------
     def ensure_collection(self, vector_size: int, recreate: bool = False) -> None:
-        from qdrant_client.models import Distance, PayloadSchemaType, VectorParams
+        from qdrant_client.models import Distance, HnswConfigDiff, PayloadSchemaType, VectorParams
 
         client = self.qdrant_client
         exists = client.collection_exists(self.collection_name)
@@ -141,7 +141,13 @@ class HybridIndexer:
         if not exists:
             client.create_collection(
                 collection_name=self.collection_name,
-                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+                vectors_config=VectorParams(
+                    size=vector_size,
+                    distance=Distance.COSINE,
+                    on_disk=True,
+                ),
+                hnsw_config=HnswConfigDiff(on_disk=True),
+                on_disk_payload=True,
             )
             keyword_fields = [
                 "doc_id",
@@ -269,35 +275,152 @@ class HybridIndexer:
         if not children:
             return
 
-        from qdrant_client.models import PointStruct
+        from qdrant_client.models import Batch
 
-        texts = [c.get("text", "") for c in children]
-        embeddings = self.dense_encoder.encode(
-            texts,
-            batch_size=batch_size,
-            normalize_embeddings=True,
-            convert_to_numpy=True,
-        )
-        vector_dim = int(embeddings.shape[1])
+        # 1. Load local disk cache of previously encoded child vectors (so re-runs skip CPU encoding)
+        cache_path = os.path.join(os.path.dirname(os.path.abspath(self.bm25_path)), "encoded_vectors_cache.pkl")
+        cached_vecs: Dict[str, List[float]] = {}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "rb") as f:
+                    cached_vecs = pickle.load(f)
+            except Exception:
+                cached_vecs = {}
+
+        # Separate children that already carry a pre-computed 384-dim vector ("_vector")
+        # or exist in cached_vecs from children that need to be embedded with SentenceTransformer.
+        to_encode_indices: List[int] = []
+        to_encode_texts: List[str] = []
+        vectors: List[Optional[List[float]]] = [None] * len(children)
+
+        for idx, c in enumerate(children):
+            pre_vec = c.get("_vector")
+            cid = str(c.get("id") or f"child_{idx}")
+            if pre_vec is not None and len(pre_vec) > 0:
+                vectors[idx] = list(pre_vec)
+            elif cid in cached_vecs:
+                vectors[idx] = cached_vecs[cid]
+            else:
+                to_encode_indices.append(idx)
+                to_encode_texts.append(c.get("text", ""))
+
+        if to_encode_texts:
+            print(f"Encoding {len(to_encode_texts)} new child chunks (reusing {len(children) - len(to_encode_texts)} pre-computed vectors)...")
+            embeddings = self.dense_encoder.encode(
+                to_encode_texts,
+                batch_size=batch_size,
+                normalize_embeddings=True,
+                convert_to_numpy=True,
+                show_progress_bar=True,
+            )
+            for idx, emb in zip(to_encode_indices, embeddings):
+                vec_list = emb.tolist()
+                vectors[idx] = vec_list
+                cid = str(children[idx].get("id") or f"child_{idx}")
+                cached_vecs[cid] = vec_list
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+                with open(cache_path, "wb") as f:
+                    pickle.dump(cached_vecs, f)
+            except Exception:
+                pass
+        else:
+            print(f"All {len(children)} child chunk vectors loaded from pre-computed cache (0 CPU encoding needed)!")
+
+        first_vec = next((v for v in vectors if v is not None), None)
+        vector_dim = len(first_vec) if first_vec is not None else 384
         self.ensure_collection(vector_size=vector_dim, recreate=recreate)
 
-        points: List[PointStruct] = []
-        for idx, (child_doc, vec) in enumerate(zip(children, embeddings)):
-            cid = child_doc.get("id") or f"child_{idx}"
-            payload = self._build_child_payload(child_doc)
-            points.append(
-                PointStruct(
-                    id=_child_point_uuid(cid),
-                    vector=vec.tolist(),
-                    payload=payload,
-                )
-            )
-            if len(points) >= batch_size:
-                self.qdrant_client.upsert(collection_name=self.collection_name, points=points)
-                points = []
+        # 2. Fast Bulk Path for Local On-Disk Qdrant:
+        # `QdrantClient` wraps `QdrantLocal` inside `self.qdrant_client._client`.
+        inner_client = getattr(self.qdrant_client, "_client", self.qdrant_client)
+        local_collections = getattr(inner_client, "collections", None)
+        local_col = local_collections.get(self.collection_name) if isinstance(local_collections, dict) else None
 
-        if points:
-            self.qdrant_client.upsert(collection_name=self.collection_name, points=points)
+        if local_col is not None and getattr(local_col, "storage", None) is not None:
+            import numpy as np
+            import sqlite3
+            from qdrant_client._pydantic_compat import construct
+            from qdrant_client.http.models import PointStruct
+            from qdrant_client.local.persistence import CollectionPersistence
+
+            storage_obj = local_col.storage
+            sql_conn = storage_obj.storage
+            sql_conn.execute("PRAGMA journal_mode=WAL;")
+            sql_conn.execute("PRAGMA synchronous=NORMAL;")
+
+            # Temporarily detach per-point SQLite persistence while populating in-memory structures,
+            # and write all rows to SQLite in bulk `executemany` transactions of 10,000 points.
+            local_col.storage = None
+            try:
+                sql_rows = []
+                total_upserted = 0
+                bulk_size = 10000
+
+                for idx, (child_doc, vec) in enumerate(zip(children, vectors)):
+                    if vec is None:
+                        continue
+                    cid = child_doc.get("id") or f"child_{idx}"
+                    point_id = _child_point_uuid(cid)
+                    payload = self._build_child_payload(child_doc)
+
+                    pt = construct(PointStruct, id=point_id, vector={"": vec}, payload=payload)
+                    local_col._upsert_point(pt)
+
+                    persisted_pt = construct(PointStruct, id=point_id, vector=vec, payload=payload)
+                    key = CollectionPersistence.encode_key(point_id)
+                    sql_rows.append((key, sqlite3.Binary(pickle.dumps(persisted_pt, protocol=4))))
+
+                    if len(sql_rows) >= bulk_size:
+                        with sql_conn:
+                            sql_conn.executemany("INSERT OR REPLACE INTO points VALUES (?, ?)", sql_rows)
+                        total_upserted += len(sql_rows)
+                        print(f"  -> [FAST WAL] Upserted {total_upserted}/{len(children)} child vectors into Qdrant...")
+                        sql_rows = []
+
+                if sql_rows:
+                    with sql_conn:
+                        sql_conn.executemany("INSERT OR REPLACE INTO points VALUES (?, ?)", sql_rows)
+                    total_upserted += len(sql_rows)
+                    print(f"  -> [FAST WAL] Upserted {total_upserted}/{len(children)} child vectors into Qdrant.")
+            finally:
+                local_col.storage = storage_obj
+        else:
+            # Standard Remote Qdrant Server Batch Upsert
+            batch_ids: List[str] = []
+            batch_vecs: List[List[float]] = []
+            batch_payloads: List[Dict[str, Any]] = []
+            upsert_batch_size = max(batch_size, 4096)
+            total_upserted = 0
+
+            for idx, (child_doc, vec) in enumerate(zip(children, vectors)):
+                if vec is None:
+                    continue
+                cid = child_doc.get("id") or f"child_{idx}"
+                batch_ids.append(_child_point_uuid(cid))
+                batch_vecs.append(vec)
+                batch_payloads.append(self._build_child_payload(child_doc))
+
+                if len(batch_ids) >= upsert_batch_size:
+                    self.qdrant_client.upsert(
+                        collection_name=self.collection_name,
+                        points=Batch(ids=batch_ids, vectors=batch_vecs, payloads=batch_payloads),
+                    )
+                    total_upserted += len(batch_ids)
+                    print(f"  -> Upserted {total_upserted}/{len(children)} child vectors into Qdrant...")
+                    batch_ids, batch_vecs, batch_payloads = [], [], []
+
+            if batch_ids:
+                self.qdrant_client.upsert(
+                    collection_name=self.collection_name,
+                    points=Batch(ids=batch_ids, vectors=batch_vecs, payloads=batch_payloads),
+                )
+                total_upserted += len(batch_ids)
+                print(f"  -> Upserted {total_upserted}/{len(children)} child vectors into Qdrant.")
+
+        # Strip transient "_vector" key after Qdrant upsert so BM25 pickle stays compact in RAM
+        for c in children:
+            c.pop("_vector", None)
 
     # -----------------------------------------------------------------
     # FULL & INCREMENTAL PUBLIC APIs
@@ -438,16 +561,10 @@ class HybridIndexer:
             self.bm25_index = data.get("bm25")
             self.child_documents = data.get("child_docs", [])
 
-        # Hydrate lightweight parent cache from SQLite
-        all_docs = self.db.list_documents()
-        self.parent_documents = {}
-        for doc in all_docs:
-            for p in self.db.get_parent_chunks_by_doc(doc["doc_id"], limit=5000):
-                self.parent_documents[p["id"]] = p
-        self.documents = list(self.parent_documents.values())
-
+        stats = self.db.get_corpus_stats()
         print(
-            f"Indexes loaded: {len(all_docs)} documents, "
-            f"{len(self.parent_documents)} parent sections, {len(self.child_documents)} child chunks."
+            f"Indexes loaded: {stats.get('documents', 0)} documents, "
+            f"{stats.get('parent_chunks', 0)} parent sections (in SQLite), "
+            f"{len(self.child_documents)} child chunks."
         )
         return True
