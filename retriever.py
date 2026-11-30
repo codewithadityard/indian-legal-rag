@@ -264,6 +264,116 @@ class HybridRetriever:
     # -----------------------------------------------------------------
     # QDRANT + BM25 HYBRID RETRIEVAL & PARENT HYDRATION
     # -----------------------------------------------------------------
+    def _top_k_indices(self, scores: np.ndarray, k: int) -> np.ndarray:
+        """Returns indices of the top-k highest scores in descending order using O(N) argpartition."""
+        n = len(scores)
+        if n == 0 or k <= 0:
+            return np.array([], dtype=np.int64)
+        k_eff = min(k, n)
+        if k_eff < n:
+            part = np.argpartition(scores, -k_eff)[-k_eff:]
+            return part[np.argsort(scores[part])[::-1]]
+        return np.argsort(scores)[::-1]
+
+    def _search_dense_numpy(
+        self,
+        query_vector: List[float],
+        limit: int,
+        allowed_indices: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """BLAS-accelerated exact cosine search over cached float32 dense_matrix (~15ms for 56k vectors)."""
+        matrix = getattr(self.indexer, "dense_matrix", None)
+        child_docs = getattr(self.indexer, "child_documents", [])
+        if matrix is None or len(matrix) != len(child_docs) or len(child_docs) == 0:
+            return []
+
+        q = np.asarray(query_vector, dtype=np.float32)
+        norm = float(np.linalg.norm(q))
+        if norm > 0.0:
+            q = q / norm
+
+        if allowed_indices is not None:
+            if not allowed_indices:
+                return []
+            idx_arr = np.asarray(allowed_indices, dtype=np.int64)
+            sub_scores = matrix[idx_arr] @ q
+            top_local = self._top_k_indices(sub_scores, limit)
+            top_pairs = [(int(idx_arr[i]), float(sub_scores[i])) for i in top_local]
+        else:
+            scores = matrix @ q
+            top_global = self._top_k_indices(scores, limit)
+            top_pairs = [(int(i), float(scores[i])) for i in top_global]
+
+        hits: List[Dict[str, Any]] = []
+        for idx, score in top_pairs:
+            c = child_docs[idx]
+            meta = c.get("metadata", {})
+            hits.append({
+                "child_id": c.get("id"),
+                "parent_id": c.get("parent_id") or meta.get("parent_id"),
+                "raw_text": c.get("raw_text", ""),
+                "child_type": c.get("child_type") or meta.get("child_type", "clause"),
+                "start_page": meta.get("start_page") or meta.get("page_number") or 1,
+                "score": score,
+                "payload": meta,
+            })
+        return hits
+
+    def search_dense(
+        self,
+        query_vector: List[float],
+        limit: int,
+        allowed_doc_ids: Optional[Set[str]] = None,
+        source_filter: str = "all",
+        section_filter: Optional[str] = None,
+        court_filter: Optional[str] = None,
+        year_filter: Optional[Union[str, int]] = None,
+        allowed_indices: Optional[List[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Executes dense vector search using fast NumPy BLAS cache when available, else Qdrant."""
+        matrix = getattr(self.indexer, "dense_matrix", None)
+        child_docs = getattr(self.indexer, "child_documents", [])
+
+        if matrix is not None and len(matrix) == len(child_docs) and len(child_docs) > 0:
+            has_any_filter = (
+                allowed_doc_ids is not None
+                or bool(section_filter)
+                or (source_filter and source_filter != "all")
+                or bool(court_filter)
+                or bool(year_filter)
+            )
+            eff_indices = allowed_indices
+            if has_any_filter and eff_indices is None:
+                eff_indices = [
+                    idx for idx, c in enumerate(child_docs)
+                    if self._matches_child_facets(
+                        c,
+                        allowed_doc_ids=allowed_doc_ids,
+                        source_filter=source_filter,
+                        section_filter=section_filter,
+                        court_filter=court_filter,
+                        year_filter=year_filter,
+                    )
+                ]
+            return self._search_dense_numpy(
+                query_vector=query_vector,
+                limit=limit,
+                allowed_indices=eff_indices if has_any_filter else None,
+            )
+
+        qdrant_filter = self._build_qdrant_filter(
+            allowed_doc_ids=allowed_doc_ids,
+            source_filter=source_filter,
+            section_filter=section_filter,
+            court_filter=court_filter,
+            year_filter=year_filter,
+        )
+        return self._search_qdrant(
+            query_vector=query_vector,
+            limit=limit,
+            qdrant_filter=qdrant_filter,
+        )
+
     def _search_qdrant(
         self,
         query_vector: List[float],
@@ -345,7 +455,7 @@ class HybridRetriever:
         doc_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Executes hard-filtered Hybrid Search (Qdrant Dense + BM25 Sparse) over Child Chunks,
+        Executes hard-filtered Hybrid Search (Qdrant/BLAS Dense + BM25 Sparse) over Child Chunks,
         fuses via RRF, and hydrates complete Parent Statutory Sections / Judgments from SQLite.
         """
         child_docs = getattr(self.indexer, "child_documents", [])
@@ -373,40 +483,39 @@ class HybridRetriever:
         # 2. Sparse BM25 Search with hard mask
         bm25_hits: List[Dict[str, Any]] = []
         num_candidates = max(top_k * 4, 30)
+        allowed_indices: Optional[List[int]] = None
+
+        if has_any_filter and child_docs:
+            allowed_indices = [
+                idx for idx, c in enumerate(child_docs)
+                if self._matches_child_facets(
+                    c,
+                    allowed_doc_ids=allowed_doc_ids,
+                    source_filter=source_filter,
+                    section_filter=section_filter,
+                    court_filter=court_filter,
+                    year_filter=year_filter,
+                )
+            ]
 
         if self.indexer.bm25_index is not None and child_docs:
-            if has_any_filter:
-                allowed_indices = [
-                    idx for idx, c in enumerate(child_docs)
-                    if self._matches_child_facets(
-                        c,
-                        allowed_doc_ids=allowed_doc_ids,
-                        source_filter=source_filter,
-                        section_filter=section_filter,
-                        court_filter=court_filter,
-                        year_filter=year_filter,
-                    )
-                ]
-            else:
-                allowed_indices = list(range(len(child_docs)))
-
-            if allowed_indices:
+            if not has_any_filter or allowed_indices:
                 tokenized_query = tokenize_legal_text(query)
                 bm25_scores = np.array(
                     self.indexer.bm25_index.get_scores(tokenized_query),
                     dtype=float,
                     copy=True,
                 )
-                if has_any_filter:
+                if has_any_filter and allowed_indices is not None:
                     mask = np.ones(len(bm25_scores), dtype=bool)
                     mask[allowed_indices] = False
                     bm25_scores[mask] = -1e9
 
-                sorted_idx = np.argsort(bm25_scores)[::-1][:num_candidates]
+                sorted_idx = self._top_k_indices(bm25_scores, num_candidates)
                 for idx in sorted_idx:
                     if bm25_scores[idx] <= -1e8:
                         continue
-                    c = child_docs[idx]
+                    c = child_docs[int(idx)]
                     bm25_hits.append({
                         "child_id": c.get("id"),
                         "parent_id": c.get("parent_id") or c.get("metadata", {}).get("parent_id"),
@@ -414,21 +523,19 @@ class HybridRetriever:
                         "child_type": c.get("child_type", "clause"),
                     })
 
-        # 3. Dense Qdrant Search with native hard Filter
-        qdrant_filter = self._build_qdrant_filter(
+        # 3. Dense Search (Fast BLAS cache when available, else native Qdrant hard filter)
+        query_vector = self.dense_encoder.encode(
+            [query], normalize_embeddings=True, convert_to_numpy=True
+        )[0].tolist()
+        dense_hits = self.search_dense(
+            query_vector=query_vector,
+            limit=num_candidates,
             allowed_doc_ids=allowed_doc_ids,
             source_filter=source_filter,
             section_filter=section_filter,
             court_filter=court_filter,
             year_filter=year_filter,
-        )
-        query_vector = self.dense_encoder.encode(
-            [query], normalize_embeddings=True, convert_to_numpy=True
-        )[0].tolist()
-        dense_hits = self._search_qdrant(
-            query_vector=query_vector,
-            limit=num_candidates,
-            qdrant_filter=qdrant_filter,
+            allowed_indices=allowed_indices,
         )
 
         # 4. Child-Level RRF + Parent Aggregation

@@ -137,13 +137,19 @@ def serve_pdf(
             return Response(
                 content=highlighted_bytes,
                 media_type="application/pdf",
-                headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+                headers={
+                    "Content-Disposition": f'inline; filename="{safe_name}"',
+                    "Cache-Control": "no-store",
+                },
             )
 
     return FileResponse(
         path=pdf_path,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{safe_name}"'},
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+        },
     )
 
 

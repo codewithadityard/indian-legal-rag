@@ -83,6 +83,11 @@ class HybridIndexer:
         self.child_documents: List[Dict[str, Any]] = []
         self.parent_documents: Dict[str, Dict[str, Any]] = {}
         self.documents: List[Dict[str, Any]] = []
+        self.dense_matrix = None
+        self.dense_vectors_path = os.path.join(
+            os.path.dirname(os.path.abspath(self.bm25_path)),
+            "dense_vectors.npy",
+        )
 
     @property
     def dense_encoder(self):
@@ -482,14 +487,38 @@ class HybridIndexer:
         # 3. Upsert new child vectors into Qdrant
         self._upsert_children_to_qdrant(new_children, recreate=False)
 
-        # 4. Update in-memory child list + rebuild BM25 & persist
-        self.child_documents = [
-            c for c in self.child_documents
+        # 4. Update in-memory child list + dense_matrix + rebuild BM25 & persist
+        keep_indices = [
+            i for i, c in enumerate(self.child_documents)
             if (c.get("metadata", {}).get("doc_id") or make_doc_id(c.get("metadata", {}).get("File_Name", ""))) != doc_id
         ]
+        prev_len = len(self.child_documents)
+        self.child_documents = [self.child_documents[i] for i in keep_indices]
         self.child_documents.extend(new_children)
         self.parent_documents.update(new_parents)
         self.documents = list(self.parent_documents.values())
+
+        if self.dense_matrix is not None and len(self.dense_matrix) == prev_len:
+            try:
+                import numpy as np
+                kept_mat = self.dense_matrix[keep_indices]
+                if new_children:
+                    new_texts = [c.get("text") or c.get("raw_text", "") for c in new_children]
+                    new_vecs = self.dense_encoder.encode(
+                        new_texts,
+                        normalize_embeddings=True,
+                        convert_to_numpy=True,
+                    ).astype(np.float32)
+                    self.dense_matrix = np.ascontiguousarray(np.vstack([kept_mat, new_vecs]), dtype=np.float32)
+                else:
+                    self.dense_matrix = np.ascontiguousarray(kept_mat, dtype=np.float32)
+                self._save_dense_matrix()
+            except Exception:
+                self.dense_matrix = None
+                if os.path.exists(self.dense_vectors_path):
+                    os.remove(self.dense_vectors_path)
+        elif os.path.exists(self.dense_vectors_path):
+            os.remove(self.dense_vectors_path)
 
         self._rebuild_bm25()
         self.save_indexes()
@@ -518,18 +547,148 @@ class HybridIndexer:
                 ),
             )
 
-        self.child_documents = [
-            c for c in self.child_documents
+        keep_indices = [
+            i for i, c in enumerate(self.child_documents)
             if (c.get("metadata", {}).get("doc_id") or make_doc_id(c.get("metadata", {}).get("File_Name", ""))) != doc_id
         ]
+        prev_len = len(self.child_documents)
+        self.child_documents = [self.child_documents[i] for i in keep_indices]
         self.parent_documents = {
             pid: p for pid, p in self.parent_documents.items()
             if (p.get("doc_id") or p.get("metadata", {}).get("doc_id")) != doc_id
         }
         self.documents = list(self.parent_documents.values())
+
+        if self.dense_matrix is not None and len(self.dense_matrix) == prev_len:
+            try:
+                import numpy as np
+                self.dense_matrix = np.ascontiguousarray(self.dense_matrix[keep_indices], dtype=np.float32)
+                self._save_dense_matrix()
+            except Exception:
+                self.dense_matrix = None
+                if os.path.exists(self.dense_vectors_path):
+                    os.remove(self.dense_vectors_path)
+        elif os.path.exists(self.dense_vectors_path):
+            os.remove(self.dense_vectors_path)
+
         self._rebuild_bm25()
         self.save_indexes()
         return removed
+
+    def _save_dense_matrix(self, target_path: Optional[str] = None) -> None:
+        """Atomically persists the contiguous float32 dense vector matrix to disk."""
+        if self.dense_matrix is None:
+            return
+        import numpy as np
+
+        path = target_path or self.dense_vectors_path
+        parent_dir = os.path.dirname(os.path.abspath(path))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "wb") as f:
+            np.save(f, self.dense_matrix)
+        os.replace(tmp_path, path)
+
+    def _load_or_build_dense_matrix(self, save_dir: Optional[str] = None) -> None:
+        """
+        Loads (or extracts once from local Qdrant storage.sqlite) a contiguous float32
+        NumPy matrix of L2-normalized child vectors so dense search runs via BLAS in ~15ms
+        instead of pure-Python QdrantLocal SQLite scanning.
+        """
+        if self._qdrant_client is not None or os.getenv("QDRANT_URL", "").strip():
+            return
+        n_children = len(self.child_documents)
+        if n_children == 0:
+            return
+
+        import sqlite3
+        import time
+        import numpy as np
+
+        cache_path = os.path.join(save_dir, "dense_vectors.npy") if save_dir else self.dense_vectors_path
+
+        if os.path.exists(cache_path):
+            try:
+                t0 = time.perf_counter()
+                arr = np.load(cache_path)
+                if arr.ndim == 2 and arr.shape[0] == n_children:
+                    self.dense_matrix = np.ascontiguousarray(arr, dtype=np.float32)
+                    print(
+                        f"Fast dense vector cache loaded: {self.dense_matrix.shape} "
+                        f"in {time.perf_counter() - t0:.2f}s (BLAS accelerated).",
+                        flush=True,
+                    )
+                    return
+            except Exception as exc:
+                print(f"Info: Could not load dense vector cache '{cache_path}' ({exc}); rebuilding...", flush=True)
+
+        sqlite_path = os.path.join(self.qdrant_path, "collection", self.collection_name, "storage.sqlite")
+        if not os.path.exists(sqlite_path):
+            return
+
+        print(
+            f"One-time optimization: Extracting {n_children} dense vectors from local Qdrant into '{cache_path}'...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        cid_to_idx: Dict[str, int] = {}
+        uuid_to_idx: Dict[str, int] = {}
+        for idx, c in enumerate(self.child_documents):
+            cid = c.get("id") or f"child_{idx}"
+            cid_to_idx[cid] = idx
+            uuid_to_idx[_child_point_uuid(cid)] = idx
+
+        matrix = None
+        matched = 0
+        try:
+            conn = sqlite3.connect(sqlite_path)
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT point FROM points")
+                while True:
+                    rows = cur.fetchmany(4096)
+                    if not rows:
+                        break
+                    for (blob,) in rows:
+                        pt = pickle.loads(blob)
+                        vec = getattr(pt, "vector", None)
+                        if isinstance(vec, dict):
+                            vec = vec.get("") if "" in vec else (next(iter(vec.values()), None))
+                        if vec is None:
+                            continue
+                        payload = getattr(pt, "payload", None) or {}
+                        cid = payload.get("child_id")
+                        target_idx = cid_to_idx.get(cid) if cid else None
+                        if target_idx is None:
+                            target_idx = uuid_to_idx.get(str(getattr(pt, "id", "")))
+                        if target_idx is None:
+                            continue
+                        v = np.asarray(vec, dtype=np.float32)
+                        if matrix is None:
+                            matrix = np.zeros((n_children, v.shape[0]), dtype=np.float32)
+                        norm = float(np.linalg.norm(v))
+                        if norm > 0.0:
+                            v = v / norm
+                        matrix[target_idx] = v
+                        matched += 1
+            finally:
+                conn.close()
+        except Exception as exc:
+            print(f"Warning: Could not build fast dense vector cache ({exc}). Will use Qdrant directly.", flush=True)
+            return
+
+        if matrix is not None and matched >= int(0.8 * n_children):
+            self.dense_matrix = matrix
+            try:
+                self._save_dense_matrix(cache_path)
+            except Exception as exc:
+                print(f"Warning: Could not persist dense vector cache ({exc}).", flush=True)
+            print(
+                f"Fast dense vector cache built: {matched}/{n_children} vectors ({matrix.shape}) "
+                f"in {time.perf_counter() - t0:.2f}s.",
+                flush=True,
+            )
 
     def save_indexes(self, save_dir: Optional[str] = None) -> None:
         """Persists lightweight BM25 + child metadata snapshot alongside SQLite & Qdrant."""
@@ -550,7 +709,7 @@ class HybridIndexer:
         os.replace(tmp_path, target_path)
 
     def load_indexes(self, save_dir: Optional[str] = None) -> bool:
-        """Loads BM25 snapshot and ensures SQLite & Qdrant client are ready."""
+        """Loads BM25 snapshot and ensures SQLite & fast dense vector cache are ready."""
         target_path = os.path.join(save_dir, "bm25_index.pkl") if save_dir else self.bm25_path
         if not os.path.exists(target_path):
             print(f"Info: BM25 snapshot '{target_path}' not found yet.")
@@ -561,10 +720,13 @@ class HybridIndexer:
             self.bm25_index = data.get("bm25")
             self.child_documents = data.get("child_docs", [])
 
+        self._load_or_build_dense_matrix(save_dir=save_dir)
+
         stats = self.db.get_corpus_stats()
         print(
             f"Indexes loaded: {stats.get('documents', 0)} documents, "
             f"{stats.get('parent_chunks', 0)} parent sections (in SQLite), "
-            f"{len(self.child_documents)} child chunks."
+            f"{len(self.child_documents)} child chunks.",
+            flush=True,
         )
         return True

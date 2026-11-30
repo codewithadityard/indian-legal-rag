@@ -113,20 +113,17 @@ class GuardedHyDERetriever:
         if allowed_doc_ids is not None and len(allowed_doc_ids) == 0:
             return docs_original, False
 
-        qdrant_filter = self.retriever._build_qdrant_filter(
+        hyde_vec = self.retriever.dense_encoder.encode(
+            [hyde_text], normalize_embeddings=True, convert_to_numpy=True
+        )[0].tolist()
+        hyde_child_hits = self.retriever.search_dense(
+            query_vector=hyde_vec,
+            limit=max(top_k * 2, 20),
             allowed_doc_ids=allowed_doc_ids,
             source_filter=source_filter,
             section_filter=section_filter,
             court_filter=court_filter,
             year_filter=year_filter,
-        )
-        hyde_vec = self.retriever.dense_encoder.encode(
-            [hyde_text], normalize_embeddings=True, convert_to_numpy=True
-        )[0].tolist()
-        hyde_child_hits = self.retriever._search_qdrant(
-            query_vector=hyde_vec,
-            limit=max(top_k * 2, 20),
-            qdrant_filter=qdrant_filter,
         )
 
         # Hydrate HyDE parents and merge without duplicates

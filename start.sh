@@ -30,7 +30,21 @@ BACKEND_PID=$!
 
 trap "kill $BACKEND_PID 2>/dev/null || true" EXIT
 
-sleep 3
+echo "Waiting for FastAPI backend to finish loading indexes..."
+MAX_WAIT=120
+ELAPSED=0
+while ! curl -sf http://127.0.0.1:8000/api/health >/dev/null 2>&1; do
+    if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+        echo "ERROR: FastAPI backend exited unexpectedly."
+        exit 1
+    fi
+    if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
+        echo "WARNING: FastAPI backend did not respond within ${MAX_WAIT}s; launching Streamlit anyway."
+        break
+    fi
+    sleep 1
+    ELAPSED=$((ELAPSED + 1))
+done
 
 echo "[2/2] Launching Streamlit on http://localhost:8501 ..."
 streamlit run app.py --server.port 8501 --server.headless false

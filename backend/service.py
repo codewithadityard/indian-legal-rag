@@ -7,6 +7,8 @@ pipeline is directly testable and reusable across CLI, API, and evaluation runne
 
 import json
 import os
+import re
+import time
 from typing import Any, Dict, Generator, List, Optional
 
 from config import BASE_PDF_DIR
@@ -58,10 +60,17 @@ class LegalRAGService:
         )
 
     def startup_load(self) -> None:
-        """Loads BM25 snapshot and ensures SQLite/Qdrant indexes are ready."""
+        """Loads BM25 snapshot, fast dense vector cache, and pre-warms encoder & reranker models."""
         loaded = self.indexer.load_indexes()
         if not loaded:
-            print("Info: No existing BM25 snapshot found. Run build_unified_index.py or upload PDFs.")
+            print("Info: No existing BM25 snapshot found. Run build_unified_index.py or upload PDFs.", flush=True)
+        try:
+            t_warm = time.perf_counter()
+            _ = self.indexer.dense_encoder
+            _ = self.reranker.reranker
+            print(f"Embedding & Reranker models pre-warmed in {time.perf_counter() - t_warm:.2f}s.", flush=True)
+        except Exception as exc:
+            print(f"Warning: Could not pre-warm ML models at startup ({exc}).", flush=True)
 
     # -----------------------------------------------------------------
     # DOCUMENT MANAGEMENT & DIRECT HEADER LOOKUP
@@ -273,22 +282,36 @@ class LegalRAGService:
         if session.get("title") in ["New Legal Consultation", "Welcome Consultation"]:
             db.update_session_title(session_id, user_query)
 
+        t0 = time.perf_counter()
         # 1. Multi-turn query condensation
         search_query = condense_query(user_query, history[-4:], llm_router=self.llm_router)
+        t_condense = time.perf_counter() - t0
         filters = filters or {}
 
         with tracer.trace_turn(query=user_query, session_id=session_id, filters=filters) as root_span:
             # 2. Direct Doc Lookup + Hard-Filtered Guarded HyDE + Reranking
-            result = self.pipeline.search_and_verify(
-                query=search_query,
-                top_k=top_k,
-                top_n=top_n,
-                source_filter=filters.get("source_filter", "all"),
-                act_filter=filters.get("act_filter"),
-                court_filter=filters.get("court_filter"),
-                year_filter=filters.get("year_filter"),
-                section_filter=filters.get("section_filter"),
-                doc_ids=filters.get("doc_ids"),
+            t1 = time.perf_counter()
+            try:
+                result = self.pipeline.search_and_verify(
+                    query=search_query,
+                    top_k=top_k,
+                    top_n=top_n,
+                    source_filter=filters.get("source_filter", "all"),
+                    act_filter=filters.get("act_filter"),
+                    court_filter=filters.get("court_filter"),
+                    year_filter=filters.get("year_filter"),
+                    section_filter=filters.get("section_filter"),
+                    doc_ids=filters.get("doc_ids"),
+                )
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                yield _sse_event("error", {"error": f"Retrieval pipeline failed: {exc}"})
+                return
+            t_retrieve = time.perf_counter() - t1
+            print(
+                f"[TIMING] condense={t_condense:.2f}s | retrieve+rerank={t_retrieve:.2f}s | hyde={result.get('used_hyde', False)}",
+                flush=True,
             )
             matched_docs = result.get("matched_docs", [])
             reranked_docs = result.get("documents", [])
@@ -407,6 +430,7 @@ class LegalRAGService:
             full_answer_parts: List[str] = []
             provider_meta: Dict[str, Any] = {"provider": "groq", "model": "", "fallback_triggered": False}
 
+            t2 = time.perf_counter()
             try:
                 token_gen, provider_meta = self.generator.stream_answer(messages)
                 observed_gen = tracer.trace_streaming_generation(
@@ -432,10 +456,12 @@ class LegalRAGService:
                     "fallback_reason": str(exc),
                 }
                 yield _sse_event("token", {"token": fallback_err})
+            t_gen = time.perf_counter() - t2
 
             full_answer = "".join(full_answer_parts)
 
             # 6. Self-RAG Gate 3 & 4: [ISSUP] Grounding Audit, [ISUSE] & Self-Correction Loop
+            t3 = time.perf_counter()
             support_audit = self.self_rag.evaluate_support_and_utility(full_answer, reranked_docs)
             if support_audit.get("needs_correction"):
                 corrected_answer, support_audit = self.self_rag.self_correct_answer(
@@ -452,6 +478,13 @@ class LegalRAGService:
                         "removed; response constrained strictly to retrieved Bare Act clauses.*"
                     )
                     yield _sse_event("token", {"token": correction_notice})
+            t_self_rag = time.perf_counter() - t3
+            print(
+                f"[TIMING] llm_gen={t_gen:.2f}s (provider={provider_meta.get('provider')}, "
+                f"model={provider_meta.get('model')}, fallback={provider_meta.get('fallback_triggered')}) "
+                f"| self_rag={t_self_rag:.2f}s | total={time.perf_counter() - t0:.2f}s",
+                flush=True,
+            )
 
             citation_audit = self.generator.verify_citations_against_context(full_answer, reranked_docs)
             self_rag_report = {
@@ -535,34 +568,79 @@ class LegalRAGService:
                 doc.close()
                 return None
 
-            # Target page (1-indexed -> 0-indexed) plus neighbor page in case section spans pages
+            # Target page (1-indexed -> 0-indexed) plus immediate neighbor pages in case section spans/offsets
             target_idx = max(0, min(total_pages - 1, (int(page_number) - 1) if page_number else 0))
             pages_to_scan = [target_idx]
             if target_idx + 1 < total_pages:
                 pages_to_scan.append(target_idx + 1)
+            if target_idx - 1 >= 0:
+                pages_to_scan.append(target_idx - 1)
 
-            # Build candidate search phrases (e.g., "43." / "Section 43" / exact query words)
+            # Build candidate search phrases (handle "31", "31(1)", "Section 31", "31. Title...", or text phrases)
+            sec_match = re.match(
+                r"^(?:sections?|secs?\.?|articles?|arts?\.?)?\s*(\d+[A-Za-z]?)\b",
+                term,
+                re.IGNORECASE,
+            )
             candidates = []
-            if re.match(r"^\d+[A-Za-z]?$", term):
-                candidates.extend([f"{term}.", f"Section {term}", f"SECTION {term}"])
-            else:
-                candidates.append(term)
-                words = [w for w in term.split() if len(w) >= 4]
-                if len(words) >= 2:
-                    candidates.append(" ".join(words[:4]))
+            is_section_term = False
+            if sec_match:
+                num = sec_match.group(1)
+                is_section_term = True
+                candidates.extend([f"{num}.", f"Section {num}", f"SECTION {num}", f"Article {num}", f"({num})"])
+            # Also include raw contiguous phrases (never drop short words like "to"/"of")
+            clean_phrase = re.sub(r"\s+", " ", term).strip()
+            if clean_phrase and clean_phrase not in candidates:
+                candidates.append(clean_phrase[:60])
+                raw_words = clean_phrase.split()
+                if len(raw_words) >= 4:
+                    candidates.append(" ".join(raw_words[:5]))
+                if len(raw_words) >= 3:
+                    candidates.append(" ".join(raw_words[:3]))
 
             hits_applied = 0
             for p_idx in pages_to_scan:
                 page = doc[p_idx]
+                page_words = None
                 for cand in candidates:
                     rects = page.search_for(cand)
-                    for r in rects[:8]:
-                        annot = page.add_highlight_annot(r)
-                        annot.set_colors(stroke=(1.0, 0.92, 0.23))
-                        annot.update()
+                    if not rects:
+                        continue
+                    for r in rects[:6]:
+                        hl_rect = fitz.Rect(r)
+                        if is_section_term and len(cand) <= 14:
+                            # Expand section-number match (e.g. "31.") across its full heading line
+                            if page_words is None:
+                                page_words = page.get_text("words")
+                            mid_y = (r.y0 + r.y1) * 0.5
+                            tol = max(6.0, (r.y1 - r.y0) * 0.65)
+                            for w in page_words:
+                                if abs(((w[1] + w[3]) * 0.5) - mid_y) <= tol and w[0] >= r.x0 - 4:
+                                    hl_rect |= fitz.Rect(w[:4])
+                        # Draw direct translucent yellow overlay (100% visible in Chrome/Edge/Firefox PDF viewers)
+                        page.draw_rect(
+                            hl_rect,
+                            color=None,
+                            fill=(1.0, 0.92, 0.15),
+                            fill_opacity=0.38,
+                            overlay=True,
+                        )
+                        try:
+                            annot = page.add_highlight_annot(hl_rect)
+                            annot.set_colors(stroke=(1.0, 0.92, 0.23))
+                            annot.update()
+                        except Exception:
+                            pass
                         hits_applied += 1
                     if hits_applied > 0:
                         break
+                if hits_applied > 0:
+                    break
+
+            print(
+                f"[PDF-HL] file={os.path.basename(pdf_path)} page={page_number} term={term!r} hits={hits_applied}",
+                flush=True,
+            )
 
             if hits_applied == 0:
                 doc.close()
@@ -572,7 +650,7 @@ class LegalRAGService:
             doc.close()
             return pdf_bytes
         except Exception as exc:
-            print(f"PDF highlight warning ({exc}); serving original PDF.")
+            print(f"PDF highlight warning ({exc}); serving original PDF.", flush=True)
             return None
 
     def audit_contract(

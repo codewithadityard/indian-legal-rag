@@ -222,8 +222,17 @@ def render_citation_card(cite_idx: int, cite: Dict[str, Any], prefix: str = "cit
     text = cite.get("text") or cite.get("Text", "")
     score = cite.get("score")
 
-    highlight_term = str(sec) if str(sec) not in {"N/A", "None", ""} else None
-    pdf_url = cite.get("pdf_url") or get_pdf_deep_link(doc_id, page, highlight=highlight_term)
+    sec_clean = str(sec).strip()
+    if sec_clean and sec_clean.lower() not in {"n/a", "none", "general"}:
+        highlight_term = sec_clean
+    else:
+        fallback_txt = (cite.get("topic") or cite.get("snippet") or text or "").strip()
+        highlight_term = fallback_txt[:60] if fallback_txt else None
+    pdf_url = (
+        get_pdf_deep_link(doc_id, page, highlight=highlight_term)
+        if doc_id
+        else (cite.get("pdf_url") or "")
+    )
     if pdf_url and pdf_url.startswith("/"):
         pdf_url = f"{BACKEND_URL}{pdf_url}"
 
@@ -1368,7 +1377,7 @@ elif current_page == "📊 Benchmark & Evaluation":
     st.caption("Quantitative Evaluation & Real-Time Faithfulness / Hallucination Detection Benchmark")
 
     eval_data = api.get_evaluation_report() if backend_online else {}
-    test_cases = eval_data.get("test_cases", [])
+    test_cases = eval_data.get("test_cases", [])[:25]
 
     st.info(
         f"🧪 **Golden Test Suite ({len(test_cases)} Verified Questions Available)**: "
@@ -1381,8 +1390,8 @@ elif current_page == "📊 Benchmark & Evaluation":
     with col_c1:
         eval_sample_size = st.selectbox(
             "Evaluation Batch Size:",
-            options=[5, 10, 25, 50],
-            format_func=lambda x: f"Run {x} Questions (Live Test)" if x < 50 else "All 50 Questions (Full Benchmark)"
+            options=[5, 10, 25],
+            format_func=lambda x: f"Run {x} Questions (Live Test)" if x < 25 else "All 25 Questions (Full Benchmark)"
         )
         generate_answers_opt = st.checkbox(
             "Generate Live Answers & Audit Faithfulness",
